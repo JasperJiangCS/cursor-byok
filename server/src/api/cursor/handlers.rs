@@ -217,7 +217,9 @@ async fn run_sse_handler(
 ) -> Result<Response<Body>> {
     let (parts, body) = buffered(request).await?;
     let request: agent::BidiRequestId = connect::decode_unary(&body)?;
+    tracing::info!(request_id = %request.request_id, "RunSSE handler entered");
     let route = registry.wait_route(&request.request_id).await;
+    tracing::info!(request_id = %request.request_id, ?route, "RunSSE route resolved");
     let trace = registry.trace(&request.request_id);
     trace.resume();
     trace.request(

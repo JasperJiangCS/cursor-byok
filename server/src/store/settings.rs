@@ -55,8 +55,12 @@ impl Default for TokenPricingSettings {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
+    /// 跟随运行环境的系统代理设置（reqwest system-proxy）。
     #[default]
     Default,
+    /// 忽略系统代理，所有出站请求直连。用于系统代理会拖慢或劫持
+    /// 可直连的模型 API（内网网关、国内公网端点）的场景。
+    Direct,
     Custom,
 }
 
@@ -673,6 +677,31 @@ mod tests {
             .unwrap();
         assert_eq!(saved.mode, ProxyMode::Custom);
         assert_eq!(saved.address, "http://127.0.0.1:7890");
+    }
+
+    /// 直连模式不依赖代理地址也能持久化：地址可以留空或保留旧值，
+    /// 模式本身决定行为（忽略系统代理）。
+    #[tokio::test]
+    async fn direct_proxy_mode_persists_without_an_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        let saved = store
+            .set_proxy_settings(ProxySettingsInput {
+                mode: ProxyMode::Direct,
+                address: String::new(),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved.mode, ProxyMode::Direct);
+        assert_eq!(
+            store.proxy_settings().await.unwrap().mode,
+            ProxyMode::Direct
+        );
     }
 
     #[tokio::test]

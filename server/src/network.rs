@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 
 use crate::{
-    store::{ProxySettingsSecret, Store},
+    store::{ProxyMode, ProxySettingsSecret, Store},
     Error, Result,
 };
 
@@ -56,6 +56,7 @@ impl NetworkClients {
         let client = client_builder(&self.store)
             .await?
             .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
             .build()?;
         cache.cursor = Some(client.clone());
         Ok(client)
@@ -98,8 +99,13 @@ pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     // Use the platform TLS stack for compatibility with provider gateways that
     // only offer legacy TLS 1.2 cipher suites unsupported by rustls.
     let mut builder = reqwest::Client::builder().use_native_tls();
-    if settings.mode.is_custom() {
-        builder = builder.proxy(custom_proxy(&settings)?);
+    match settings.mode {
+        // 自定义代理只豁免本地回环，其余目的地一律经代理转发。
+        ProxyMode::Custom => builder = builder.proxy(custom_proxy(&settings)?),
+        // 直连模式必须显式关闭代理解析：不设置时 reqwest 会读取系统代理
+        // （system-proxy 特性），导致直连诉求静默失效。
+        ProxyMode::Direct => builder = builder.no_proxy(),
+        ProxyMode::Default => {}
     }
     Ok(builder)
 }
@@ -111,8 +117,10 @@ pub async fn client(store: &Store) -> Result<reqwest::Client> {
 pub async fn blocking_client_builder(store: &Store) -> Result<reqwest::blocking::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
     let mut builder = reqwest::blocking::Client::builder().use_native_tls();
-    if settings.mode.is_custom() {
-        builder = builder.proxy(custom_proxy(&settings)?);
+    match settings.mode {
+        ProxyMode::Custom => builder = builder.proxy(custom_proxy(&settings)?),
+        ProxyMode::Direct => builder = builder.no_proxy(),
+        ProxyMode::Default => {}
     }
     Ok(builder)
 }
@@ -166,6 +174,39 @@ mod tests {
             username: String::new(),
             password: String::new(),
         }
+    }
+
+    /// 直连模式下客户端必须能正常构建，且持久化取值链路（store → builder）
+    /// 全程无地址校验依赖。reqwest 的 blocking 客户端持有独立 runtime，
+    /// 无法在 async 测试中安全 drop，故不在此覆盖。
+    #[tokio::test]
+    async fn direct_mode_builds_clients_without_a_proxy_address() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("test.db").display()
+        ))
+        .await
+        .unwrap();
+        store
+            .set_proxy_settings(crate::store::ProxySettingsInput {
+                mode: ProxyMode::Direct,
+                address: String::new(),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+
+        client_builder(&store).await.unwrap().build().unwrap();
+        let clients = NetworkClients::new(store);
+        clients.default_client().await.unwrap();
+        clients.cursor_client().await.unwrap();
+        clients
+            .provider_client(Duration::from_secs(30))
+            .await
+            .unwrap();
     }
 
     #[test]

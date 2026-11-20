@@ -162,6 +162,12 @@ pub fn is_cursor_host(host: &str) -> bool {
 }
 
 fn is_local_path(path: &str) -> bool {
+    // 自动更新检查带版本号与构建哈希（/updates/api/update/<platform>/<app>/
+    // <version>/<hash>/<channel>），只能前缀匹配。返回 204 即 Squirrel.Mac 的
+    // 「无可用更新」语义：不下载、不安装，版本锁定在本机现有 Cursor。
+    if path.starts_with("/updates/api/update/") {
+        return true;
+    }
     matches!(
         path,
         "/agent.v1.AgentService/RunSSE"
@@ -237,8 +243,23 @@ mod tests {
             "/agent.v1.AgentService/UpdateConversationMetadata",
             "/auth/full_stripe_profile",
             "/auth/stripe_profile",
+            "/aiserver.v1.DashboardService/GetManagedSkills",
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
         }
+    }
+
+    /// 自动更新检查带版本号与哈希，必须按前缀整体拦截，否则一次自动升级
+    /// 就会改写协议使本地劫持失效。
+    #[test]
+    fn update_checks_are_intercepted_by_prefix() {
+        assert!(is_local_path(
+            "/updates/api/update/darwin-arm64/cursor/3.31.11/f66bcf11/stable"
+        ));
+        assert!(is_local_path(
+            "/updates/api/update/win32-x64/cursor/3.30.0/abc/beta"
+        ));
+        assert!(!is_local_path("/updates/api/other"));
+        assert!(!is_local_path("/agent.v1.AgentService/Run"));
     }
 }

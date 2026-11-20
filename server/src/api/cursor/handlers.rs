@@ -3,7 +3,7 @@ use axum::{
     body::{to_bytes, Body, Bytes},
     extract::{DefaultBodyLimit, Extension, State},
     http::{header, HeaderMap, HeaderValue, Request, Response, StatusCode},
-    routing::{get, post},
+    routing::{any, get, post},
     Router,
 };
 use tower_http::decompression::RequestDecompressionLayer;
@@ -46,6 +46,8 @@ fn router_with_proxy(
     let free_entitlements = FreeEntitlementCache::default();
     Router::new()
         .route("/__byok-api__/healthz", get(health))
+        .route("/updates/api/update/{*rest}", any(no_update))
+        .route("/updates/api/update", any(no_update))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
         .route(
@@ -194,6 +196,14 @@ fn router_with_proxy(
 }
 
 async fn health() -> StatusCode {
+    StatusCode::NO_CONTENT
+}
+
+/// Cursor 自动更新检查（`/updates/api/update/...`，Squirrel.Mac 轮询）。
+/// 204 No Content 是「无可用更新」语义：客户端不下载也不安装，版本锁定
+/// 在本机现有 Cursor。这是 BYOK 适配版本与官方发布解耦后的必要锁定，
+/// 否则一次自动升级就可能再次改变协议并使劫持失效。
+async fn no_update() -> StatusCode {
     StatusCode::NO_CONTENT
 }
 

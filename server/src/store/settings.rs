@@ -548,9 +548,8 @@ impl Store {
 mod tests {
     use super::{
         read_proxy_settings, CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
-        ProxySettingsInput, ProxySettingsSecret, Store, TabMode, TabSettings,
-        TokenPricingSettings, DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN,
-        PROXY_SETTINGS_KEY,
+        ProxySettingsInput, ProxySettingsSecret, Store, TabMode, TabSettings, TokenPricingSettings,
+        DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
     };
 
     /// 公共中继拦截只针对 Public 模式；Direct（官方）与 Custom（自建）放行。

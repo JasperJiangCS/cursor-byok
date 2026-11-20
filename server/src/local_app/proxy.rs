@@ -114,6 +114,13 @@ impl HttpHandler for CursorRelay {
     ) -> RequestOrResponse {
         let original = request.uri().clone();
         let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
+        tracing::info!(
+            version = ?request.version(),
+            host = original.host().unwrap_or_default(),
+            path = original.path(),
+            locally_routed,
+            "mitm request observed"
+        );
         if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);
@@ -186,6 +193,18 @@ fn is_local_path(path: &str) -> bool {
             | "/aiserver.v1.AiService/WriteGitCommitMessage"
             | "/aiserver.v1.NetworkService/IsConnected"
             | "/aiserver.v1.AnalyticsService/BootstrapStatsig"
+            // 本地空应答的噪声 RPC（见 cursor/services/compatibility.rs）：
+            // 若不入白名单，MITM 会把它们透传上游，本地应答形同虚设。
+            | "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam"
+            | "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam"
+            | "/aiserver.v1.DashboardService/GetScmConnectionStatus"
+            | "/aiserver.v1.BackgroundComposerService/GetGithubAccessTokenForRepos"
+            | "/aiserver.v1.AnalyticsService/Batch"
+            // Cursor 3.31 起的 agent 传输：旧的 RunSSE/BidiAppend 事件流被
+            // BidiService 的流式端点取代（请求信封不变，仍以 BidiRequestId
+            // 定位运行）。不路由本地的话这些请求会透传上游并被假 token 拒绝。
+            | "/aiserver.v1.BidiService/StreamBidiSSE"
+            | "/aiserver.v1.BidiService/StreamBidiPoll"
             | "/auth/full_stripe_profile"
             | "/auth/stripe_profile"
     )

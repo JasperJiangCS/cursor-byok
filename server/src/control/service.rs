@@ -287,6 +287,13 @@ impl ControlService {
         disabled_ad_ids: Option<&str>,
         language: &str,
     ) -> Result<AdRuntime> {
+        // 广告服务与公共 tab 中继是同一第三方（ADS_ENDPOINT 即 tab.leokun.cn）。
+        // 公共中继被本地策略禁用时，广告同样不得向其传输设备与版本信息，
+        // 直接返回空列表；否则 UI 会因为上游故障反复重试（表现为 525 告警刷屏）。
+        if self.store.tab_settings().await?.public_relay_blocked() {
+            tracing::info!("advertisement fetch suppressed: public relay disabled by local policy");
+            return Ok(AdRuntime { slots: Vec::new() });
+        }
         let client = self.clients.default_client().await?;
         let installation_id = self.store.installation_id().await?;
         let mut request = client
@@ -314,6 +321,10 @@ impl ControlService {
     }
 
     pub(super) async fn dismiss_ad(&self, ad_id: &str, input: &AdDismissalInput) -> Result<()> {
+        // 与 ads() 同一策略：中继被禁时， dismissal 请求也不得离开本机。
+        if self.store.tab_settings().await?.public_relay_blocked() {
+            return Ok(());
+        }
         let client = self.clients.default_client().await?;
         let installation_id = self.store.installation_id().await?;
         let mut endpoint = Url::parse(ADS_ENDPOINT).map_err(|error| {

@@ -452,6 +452,24 @@ fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
+    // 默认变体跟随用户在模型配置里设置的上下文档位与思考强度：
+    // Cursor 的"继承父会话模型"与下拉框初始值都取目录里的默认变体，
+    // 之前写死 200k/high，导致子代理只继承模型名、参数回落默认档。
+    let default_context = model
+        .context_window_tokens
+        .and_then(|tokens| {
+            contexts
+                .iter()
+                .find(|(value, _)| parse_token_count(value) == Some(tokens))
+                .map(|(value, _)| value.clone())
+        })
+        .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned());
+    let default_effort = model
+        .reasoning_effort
+        .as_deref()
+        .and_then(|effort| EFFORTS.iter().find(|(value, _)| *value == effort))
+        .map(|(value, _)| *value)
+        .unwrap_or("high");
     let tooltip = model_tooltip(model);
     let variants = model_variants(
         &model.model_hash,
@@ -459,6 +477,10 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         &tooltip,
         &contexts,
         true,
+        VariantDefaults {
+            context: &default_context,
+            effort: Some(default_effort),
+        },
     );
     let legacy_slugs = variants
         .iter()
@@ -579,14 +601,34 @@ fn model_parameters(
     parameters
 }
 
+/// 目录默认变体的参数:context 档位与思考强度。Cursor 的"继承父会话模型"
+/// 与下拉框初始值都取默认变体,因此这里必须跟随用户在模型配置里的设置。
+struct VariantDefaults<'a> {
+    context: &'a str,
+    effort: Option<&'a str>,
+}
+
 fn model_variants(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
     contexts: &[(String, String)],
     thinking: bool,
+    defaults: VariantDefaults<'_>,
 ) -> Vec<ModelVariant> {
-    // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
+    // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast,默认变体也随之无 Effort;
+    // 思考模型未指定强度时沿用历史默认 high。
+    let defaults = if thinking {
+        VariantDefaults {
+            effort: defaults.effort.or(Some("high")),
+            ..defaults
+        }
+    } else {
+        VariantDefaults {
+            effort: None,
+            ..defaults
+        }
+    };
     let efforts: &[Option<(&str, &str)>] = if thinking {
         &[
             Some(EFFORTS[0]),
@@ -599,17 +641,17 @@ fn model_variants(
         &[None]
     };
     let mut variants = Vec::with_capacity(contexts.len() * efforts.len() * 2);
-    for (context, context_name) in contexts {
+    for option in contexts {
         for effort in efforts {
             for fast in [false, true] {
                 variants.push(model_variant(
                     name,
                     display_name,
                     tooltip,
-                    context,
-                    context_name,
+                    option,
                     *effort,
                     fast,
+                    &defaults,
                 ));
             }
         }
@@ -621,11 +663,12 @@ fn model_variant(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
-    context: &str,
-    context_name: &str,
+    option: &(String, String),
     effort: Option<(&str, &str)>,
     fast: bool,
+    defaults: &VariantDefaults<'_>,
 ) -> ModelVariant {
+    let (context, context_name) = (option.0.as_str(), option.1.as_str());
     let mut suffix = Vec::with_capacity(3);
     if context != DEFAULT_CONTEXT {
         suffix.push(context_name);
@@ -645,7 +688,7 @@ fn model_variant(
         )
     };
     let is_default =
-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
+        context == defaults.context && !fast && effort.map(|(effort, _)| effort) == defaults.effort;
     let mut parameter_values = vec![ModelParameterValue {
         id: "context".into(),
         value: context.into(),
@@ -696,7 +739,17 @@ fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
     };
     // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
     let contexts = context_options(None);
-    let variants = model_variants(&model.id, &model.display_name, &tooltip, &contexts, true);
+    let variants = model_variants(
+        &model.id,
+        &model.display_name,
+        &tooltip,
+        &contexts,
+        true,
+        VariantDefaults {
+            context: DEFAULT_CONTEXT,
+            effort: Some("high"),
+        },
+    );
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -800,6 +853,45 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
         }
+    }
+
+    fn default_variant(variants: &[ModelVariant]) -> Option<&ModelVariant> {
+        variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config.is_some())
+    }
+
+    fn variant_params(variant: &ModelVariant) -> Vec<(&str, &str)> {
+        variant
+            .parameter_values
+            .iter()
+            .map(|value| (value.id.as_str(), value.value.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn default_variant_follows_model_config() {
+        // 用户配置 1M 上下文 + max 思考强度时,目录默认变体必须跟随,
+        // 否则 Cursor 的子代理"继承父模型"与下拉框初始值会回落到 200k/high。
+        let mut configured = model();
+        configured.context_window_tokens = Some(1_000_000);
+        configured.reasoning_effort = Some("max".into());
+        let entry = available_model(&configured);
+        let params =
+            variant_params(default_variant(&entry.variants).expect("default variant exists"));
+        assert!(params.contains(&("context", "1m")));
+        assert!(params.contains(&("reasoning", "max")));
+        assert!(params.contains(&("fast", "false")));
+    }
+
+    #[test]
+    fn default_variant_falls_back_to_200k_high() {
+        // 未配置上下文/思考强度时保持旧行为:200k + high。
+        let entry = available_model(&model());
+        let params =
+            variant_params(default_variant(&entry.variants).expect("default variant exists"));
+        assert!(params.contains(&("context", "200k")));
+        assert!(params.contains(&("reasoning", "high")));
     }
 
     #[test]

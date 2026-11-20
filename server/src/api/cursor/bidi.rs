@@ -13,6 +13,7 @@ use crate::{
     Error, Result,
 };
 
+#[derive(Debug)]
 pub struct DecodedAppend {
     pub request_id: String,
     pub seqno: i64,
@@ -160,18 +161,19 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
         .map(|id| id.request_id.as_str())
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error::Protocol("BidiAppend request_id is required".into()))?;
-    if !request.data_binary.is_empty() {
-        return Err(Error::Protocol(
-            "BidiAppend data_binary is not part of the captured protocol".into(),
-        ));
-    }
-    if request.data.is_empty() {
+    // 载荷始终是 AgentClientMessage 的 protobuf 字节：旧客户端放 hex 字符串进
+    // data；Cursor 3.31 起改放原始字节进 data_binary（binaryEncoding 路径）。
+    // 两者是同一编码，只是传输容器不同。
+    let payload = if !request.data_binary.is_empty() {
+        request.data_binary.clone()
+    } else if !request.data.is_empty() {
+        hex::decode(&request.data)
+            .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?
+    } else {
         return Err(Error::Protocol(
             "BidiAppend contains no AgentClientMessage".into(),
         ));
-    }
-    let payload = hex::decode(&request.data)
-        .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?;
+    };
     Ok(DecodedAppend {
         request_id: request_id.into(),
         seqno: request.append_seqno,
@@ -208,4 +210,55 @@ pub async fn append(
         })
         .await?;
     Ok(ai::BidiAppendResponse {})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_message() -> agent::AgentClientMessage {
+        agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::ClientHeartbeat(
+                agent::ClientHeartbeat {},
+            )),
+        }
+    }
+
+    fn request(data: String, data_binary: Vec<u8>) -> ai::BidiAppendRequest {
+        ai::BidiAppendRequest {
+            data,
+            request_id: Some(ai::BidiRequestId {
+                request_id: "req".into(),
+            }),
+            append_seqno: 7,
+            data_binary,
+        }
+    }
+
+    /// 旧客户端（hex 字符串进 data）与新客户端（原始字节进 data_binary，
+    /// Cursor 3.31 的 binaryEncoding 路径）必须解码出相同的 AgentClientMessage。
+    #[test]
+    fn data_binary_and_hex_data_decode_identically() {
+        let bytes = sample_message().encode_to_vec();
+
+        let legacy = decode(&request(hex::encode(&bytes), Vec::new())).unwrap();
+        let modern = decode(&request(String::new(), bytes)).unwrap();
+
+        assert_eq!(legacy.request_id, "req");
+        assert_eq!(modern.request_id, "req");
+        assert_eq!(legacy.seqno, 7);
+        assert_eq!(modern.seqno, 7);
+        assert_eq!(legacy.message, modern.message);
+        assert!(matches!(
+            modern.message.message,
+            Some(agent::agent_client_message::Message::ClientHeartbeat(_))
+        ));
+    }
+
+    /// 两种载体同时为空必须被拒绝，而不是静默当作空消息。
+    #[test]
+    fn empty_payload_is_rejected() {
+        let error = decode(&request(String::new(), Vec::new())).unwrap_err();
+        assert!(error.to_string().contains("no AgentClientMessage"));
+    }
 }

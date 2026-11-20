@@ -15,6 +15,7 @@ use crate::{
 
 use super::{
     consume_model_cycle,
+    model_cycle::ModelCycleFailure,
     model_retry::{should_retry, MODEL_RETRY_DELAY},
     CommitBarrier, CommitCause, MessagesCommitted, RunCommand, RunEvent, RunFailure, RunOutcome,
     RunPort,
@@ -759,6 +760,32 @@ impl RunEngine {
         }
     }
 
+    /// 摘要模型调用失败时:流里已产出的部分正文仍然远好于兜底(例如上游以
+    /// response.incomplete 终止但已写了半段摘要),优先保留;没有正文才走兜底。
+    fn summary_or_fallback(
+        failure: &ModelCycleFailure,
+        compactable: &[CanonicalMessage],
+    ) -> (String, Option<Usage>) {
+        let partial = failure.partial_text.trim();
+        if partial.is_empty() {
+            tracing::warn!(
+                error = ?failure.failure,
+                "automatic compaction model failed; using fallback"
+            );
+            (
+                super::compaction::fallback_summary(compactable),
+                failure.usage,
+            )
+        } else {
+            tracing::warn!(
+                error = ?failure.failure,
+                chars = partial.len(),
+                "automatic compaction model failed; keeping partial summary"
+            );
+            (partial.to_string(), failure.usage)
+        }
+    }
+
     async fn auto_compact(
         &self,
         prepared: &PreparedRun,
@@ -870,10 +897,7 @@ impl RunEngine {
                 super::compaction::fallback_summary(&compactable),
                 cycle.usage,
             ),
-            (true, Err(failure)) => (
-                super::compaction::fallback_summary(&compactable),
-                failure.usage,
-            ),
+            (true, Err(failure)) => Self::summary_or_fallback(&failure, &compactable),
             (false, Ok(cycle)) if cycle.calls.is_empty() && !cycle.text.trim().is_empty() => {
                 (cycle.text.trim().to_string(), cycle.usage)
             }
@@ -884,13 +908,7 @@ impl RunEngine {
                     cycle.usage,
                 )
             }
-            (false, Err(failure)) => {
-                tracing::warn!(error = ?failure.failure, "automatic compaction model failed; using fallback");
-                (
-                    super::compaction::fallback_summary(&compactable),
-                    failure.usage,
-                )
-            }
+            (false, Err(failure)) => Self::summary_or_fallback(&failure, &compactable),
         };
         let event_id = format!("summary:auto:{}:{provider_call_index}", prepared.run_id);
         let summary_message = CanonicalMessage {

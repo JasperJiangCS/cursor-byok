@@ -4,13 +4,16 @@ use std::collections::HashSet;
 
 use crate::{
     model::{
-        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, PreparedRun,
-        ProjectedContent, ProjectedMessage, Role,
+        estimate_context_tokens, estimate_projected_messages_tokens, CanonicalMessage, ContentPart,
+        MessageContent, PreparedRun, ProjectedContent, ProjectedMessage, Role,
     },
     store::ContextUsageAnchor,
 };
 
 const FALLBACK_CHARS: usize = 12_000;
+
+/// 单条消息在 fallback 摘要里的字符上限,防止一条超长工具输出吃光预算。
+const FALLBACK_MESSAGE_CHARS: usize = 2_000;
 
 /// Fraction of the context window kept free, as a divisor: 10 = 10%.
 ///
@@ -22,7 +25,10 @@ const FALLBACK_CHARS: usize = 12_000;
 /// there was room. A proportional reserve absorbs that drift and scales with
 /// the model: a 200K window keeps 20K free and a 1M window keeps 100K.
 const CONTEXT_RESERVE_DIVISOR: u64 = 10;
-pub(super) const OUTPUT_TOKENS: u64 = 4_096;
+/// Summary 输出上限。要点:OpenAI Responses 协议里隐藏推理 token 也计入该额度,
+/// 4_096 对推理型模型常常"推理吃完额度、正文没写完"直接 incomplete;16K 在 1M
+/// 级窗口的预算数学(context_budget - OUTPUT_TOKENS)里也完全放得下。
+pub(super) const OUTPUT_TOKENS: u64 = 16_384;
 pub(super) const INSTRUCTIONS: &str = "Summarize the conversation for the next model turn. Preserve goals, constraints, decisions, files, commands, errors, results, and unfinished work. Do not call tools. Return only the concise durable summary.";
 
 /// Usable prompt budget: the window minus the proportional reserve.
@@ -195,25 +201,143 @@ pub(super) fn partition(
 }
 
 pub(super) fn fallback_summary(messages: &[CanonicalMessage]) -> String {
-    let serialized = serde_json::to_string(messages).unwrap_or_default();
-    let start = serialized
-        .char_indices()
-        .rev()
-        .nth(FALLBACK_CHARS.saturating_sub(1))
-        .map_or(0, |(index, _)| index);
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    for message in messages.iter().rev() {
+        let Some(line) = render_fallback_message(message) else {
+            continue;
+        };
+        if used + line.len() > FALLBACK_CHARS && !lines.is_empty() {
+            break;
+        }
+        used += line.len();
+        lines.push(line);
+        if used >= FALLBACK_CHARS {
+            break;
+        }
+    }
     format!(
-        "Durable recent conversation state:\n{}",
-        &serialized[start..]
+        "Durable recent conversation state (fallback, newest first):\n{}",
+        lines.join("\n")
     )
+}
+
+/// 把单条消息渲染成可读文本;空消息(如纯图片)返回 None 跳过。
+fn render_fallback_message(message: &CanonicalMessage) -> Option<String> {
+    let role = match message.role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    };
+    let body = match &message.content {
+        MessageContent::Parts { parts } => parts
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::Text { text } => Some(text.as_str()),
+                ContentPart::Image { .. } => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        MessageContent::Assistant {
+            text, tool_calls, ..
+        } => {
+            let mut body = text.clone();
+            if !tool_calls.is_empty() {
+                let names = tool_calls
+                    .iter()
+                    .map(|call| call.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let note = format!("[tool calls: {names}]");
+                body = if body.trim().is_empty() {
+                    note
+                } else {
+                    format!("{body}\n{note}")
+                };
+            }
+            body
+        }
+        MessageContent::ToolResult(result) => format!(
+            "[{}{} output] {}",
+            result.name,
+            if result.is_error { " (error)" } else { "" },
+            result.content
+        ),
+    };
+    let body = body.trim();
+    if body.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "{role}: {}",
+        truncate_chars(body, FALLBACK_MESSAGE_CHARS)
+    ))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars)
+        .map_or(text.len(), |(index, _)| index);
+    format!("{}…[truncated]", &text[..end])
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{
-        project_messages, CheckpointId, ContentPart, ConversationId, ModelSpec, Origin, PromptSpec,
-        Role, RunAction, RunId, RunKind,
+        project_messages, CanonicalMessage, CheckpointId, ContentPart, ConversationId, ModelSpec,
+        Origin, PromptSpec, Role, RunAction, RunId, RunKind,
     };
+
+    #[test]
+    fn fallback_summary_keeps_recent_messages_as_readable_text() {
+        // 兜底摘要应是可读的"角色: 文本"行(新→旧),而不是旧实现的 JSON 尾巴。
+        let messages = vec![
+            CanonicalMessage::text("m1", Role::User, Origin::User, "oldest message"),
+            CanonicalMessage::text("m2", Role::Assistant, Origin::Assistant, "middle reply"),
+            CanonicalMessage::text("m3", Role::User, Origin::User, "newest message"),
+        ];
+        let summary = fallback_summary(&messages);
+        assert!(summary.contains("user: newest message"));
+        assert!(summary.contains("assistant: middle reply"));
+        assert!(summary.starts_with("Durable recent conversation state"));
+        assert!(!summary.contains("{\"message_id\""));
+    }
+
+    #[test]
+    fn fallback_summary_drops_oldest_when_over_budget() {
+        let count = FALLBACK_CHARS / FALLBACK_MESSAGE_CHARS + 2;
+        let mut messages = Vec::new();
+        for index in 0..count {
+            let marker = format!("MSG{index:02} ");
+            let pad = FALLBACK_MESSAGE_CHARS - marker.len() - 1;
+            messages.push(CanonicalMessage::text(
+                format!("m{index}"),
+                Role::User,
+                Origin::User,
+                format!("{marker}{}", "x".repeat(pad)),
+            ));
+        }
+        let summary = fallback_summary(&messages);
+        // 预算装不下全部时:最新的必须保留,最老的可以丢弃。
+        let newest = count - 1;
+        assert!(summary.contains(&format!("MSG{newest:02}")));
+        assert!(!summary.contains("MSG00"));
+    }
+
+    #[test]
+    fn fallback_summary_truncates_single_huge_message() {
+        let huge = "y".repeat(FALLBACK_MESSAGE_CHARS * 3);
+        let messages = vec![CanonicalMessage::text("m1", Role::User, Origin::User, huge)];
+        let summary = fallback_summary(&messages);
+        assert!(summary.contains("[truncated]"));
+        assert!(summary.len() < FALLBACK_MESSAGE_CHARS + 500);
+    }
 
     fn prepared(context_window_tokens: u64) -> PreparedRun {
         let mut model = ModelSpec::new("model");

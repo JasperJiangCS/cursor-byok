@@ -110,6 +110,14 @@ impl TabSettings {
             TabMode::Custom => Some(&self.address),
         }
     }
+
+    /// 本地安全策略：公共中继是外部第三方服务，tab 请求体携带代码上下文、
+    /// 编辑遥测与文件同步内容，广告请求也携带设备与版本信息，禁止向其传输
+    /// 任何数据。走该判断的所有出站请求都必须本地处理或快速失败。
+    /// Custom（用户显式配置的自建中继）与 Direct（官方 api2.cursor.sh）不受影响。
+    pub fn public_relay_blocked(&self) -> bool {
+        self.service_url() == Some(PUBLIC_TAB_SERVICE_URL)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -536,9 +544,26 @@ impl Store {
 mod tests {
     use super::{
         read_proxy_settings, CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
-        ProxySettingsInput, ProxySettingsSecret, Store, TokenPricingSettings,
-        DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
+        ProxySettingsInput, ProxySettingsSecret, Store, TabMode, TabSettings,
+        TokenPricingSettings, DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN,
+        PROXY_SETTINGS_KEY,
     };
+
+    /// 公共中继拦截只针对 Public 模式；Direct（官方）与 Custom（自建）放行。
+    #[test]
+    fn public_relay_policy_only_blocks_the_public_relay() {
+        assert!(TabSettings::default().public_relay_blocked());
+        assert!(!TabSettings {
+            mode: TabMode::Direct,
+            address: String::new(),
+        }
+        .public_relay_blocked());
+        assert!(!TabSettings {
+            mode: TabMode::Custom,
+            address: "https://relay.internal.example".into(),
+        }
+        .public_relay_blocked());
+    }
 
     /// The `outbound_proxy` row exactly as builds before the `system` -> `default`
     /// rename wrote it.

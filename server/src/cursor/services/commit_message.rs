@@ -32,7 +32,7 @@ use crate::{
     },
     plugin::ADAPTER_ID_PREFIX,
     provider::{ModelEvent, Provider},
-    store::CommitSettings,
+    store::{CommitSettings, PUBLIC_TAB_SERVICE_URL},
     Error, Result,
 };
 
@@ -62,6 +62,12 @@ async fn forward_direct(
 ) -> Result<Response<Body>> {
     let settings = registry.store().tab_settings().await?;
     match settings.service_url() {
+        // 本地安全策略：commit message 请求体携带 staged diff（代码内容），
+        // 禁止转发到公共中继；快速失败（502）。需要本地生成可在设置里配置
+        // commit model；自建中继（Custom）与官方直连（Direct）不受影响。
+        Some(service_url) if service_url == PUBLIC_TAB_SERVICE_URL => Err(Error::Provider(
+            "public relay disabled: outbound transmission blocked by local policy".into(),
+        )),
         Some(service_url) => proxy::forward_to_service(&upstream, request, service_url).await,
         None => proxy::forward(Extension(upstream), request).await,
     }

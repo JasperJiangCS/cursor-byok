@@ -7,7 +7,7 @@ use axum::{
     Router,
 };
 
-use crate::{api::cursor::proxy, cursor::transport::TransportRegistry, Result};
+use crate::{api::cursor::proxy, cursor::transport::TransportRegistry, Error, Result};
 
 pub const TAB_PATHS: [&str; 16] = [
     "/aiserver.v1.AiService/StreamCpp",
@@ -44,6 +44,13 @@ async fn forward(
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let settings = registry.store().tab_settings().await?;
+    // 策略细节见 TabSettings::public_relay_blocked；快速失败（502）也为了避免
+    // 中继故障时挂住 Cursor 的请求管线（表现为 endless preparing）。
+    if settings.public_relay_blocked() {
+        return Err(Error::Provider(
+            "public tab relay disabled: outbound transmission blocked by local policy".into(),
+        ));
+    }
     match settings.service_url() {
         Some(service_url) => proxy::forward_to_service(&upstream, request, service_url).await,
         None => proxy::forward(Extension(upstream), request).await,

@@ -114,13 +114,6 @@ impl HttpHandler for CursorRelay {
     ) -> RequestOrResponse {
         let original = request.uri().clone();
         let locally_routed = should_route_locally(original.path(), *self.tab_mode.read());
-        tracing::info!(
-            version = ?request.version(),
-            host = original.host().unwrap_or_default(),
-            path = original.path(),
-            locally_routed,
-            "mitm request observed"
-        );
         if is_cursor_host(original.host().unwrap_or_default()) && locally_routed {
             if let Ok(value) = original.to_string().parse() {
                 request.headers_mut().insert(UPSTREAM_URL_HEADER, value);

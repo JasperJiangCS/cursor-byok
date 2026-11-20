@@ -1,5 +1,11 @@
 //! Selects local handling or the configured official Cursor upstream.
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Optional-service forwards (tab/file-sync relays such as the public tab
+/// service) must fail fast: a dead relay otherwise stalls Cursor's request
+/// pipeline until the HTTP client's total timeout, which surfaces as an
+/// endless "preparing" state in the UI.
+const SERVICE_UPSTREAM_HEADERS_TIMEOUT: Duration = Duration::from_secs(10);
 
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -96,12 +102,29 @@ async fn forward_request(
     remove_hop_by_hop_headers(&mut headers);
 
     let client = proxy.client().await?;
-    let upstream = client
+    let send_fut = client
         .request(parts.method.clone(), url)
         .headers(headers)
         .body(reqwest::Body::wrap_stream(body.into_data_stream()))
-        .send()
-        .await;
+        .send();
+    let upstream = if service_url.is_some() {
+        match tokio::time::timeout(SERVICE_UPSTREAM_HEADERS_TIMEOUT, send_fut).await {
+            Ok(result) => result,
+            Err(_elapsed) => {
+                tracing::warn!(
+                    method = %parts.method,
+                    path,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "service upstream timed out before response headers"
+                );
+                return Err(crate::Error::Provider(format!(
+                    "service upstream timed out after {SERVICE_UPSTREAM_HEADERS_TIMEOUT:?}"
+                )));
+            }
+        }
+    } else {
+        send_fut.await
+    };
 
     let upstream = match upstream {
         Ok(response) => response,

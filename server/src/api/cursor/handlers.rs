@@ -153,6 +153,28 @@ fn router_with_proxy(
             analytics::BOOTSTRAP_STATSIG_PATH,
             post(analytics::bootstrap_statsig),
         )
+        // 这些 RPC 在 BYOK（无官方登录态）下转发上游必然 401 且客户端高频重试，
+        // 统一按其「空应答即合法」的语义本地应答，见 compatibility 模块内的说明。
+        .route(
+            "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
+            post(compatibility::team_admin_settings),
+        )
+        .route(
+            "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam",
+            post(compatibility::team_repos),
+        )
+        .route(
+            "/aiserver.v1.DashboardService/GetScmConnectionStatus",
+            post(compatibility::scm_connection_status),
+        )
+        .route(
+            "/aiserver.v1.BackgroundComposerService/GetGithubAccessTokenForRepos",
+            post(compatibility::github_access_token),
+        )
+        .route(
+            "/aiserver.v1.AnalyticsService/Batch",
+            post(compatibility::analytics_batch),
+        )
         .route("/auth/full_stripe_profile", get(account::stripe_profile))
         .route("/auth/stripe_profile", get(account::stripe_profile))
         .merge(tab::router())

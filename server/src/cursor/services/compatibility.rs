@@ -48,6 +48,47 @@ pub async fn update_conversation_metadata(
     .await
 }
 
+// BYOK 模式没有官方登录态，以下 RPC 转发上游必然 401，而客户端会高频重试
+// （单日可达千次，刷屏且徒增上游请求）。它们的空应答都有明确语义：
+// —— 团队设置/仓库：「OrEmptyIfNotInTeam」，空 = 不在任何团队，正是设计值；
+// —— SCM 连接状态：空 = 没有外部源码管理连接，本地会话不受影响；
+// —— GitHub 令牌：空令牌，客户端本就有 fallback 分支；
+// —— 分析上报：空确认即视为送达。
+pub async fn team_admin_settings(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+pub async fn team_repos(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+pub async fn scm_connection_status(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+pub async fn github_access_token(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+pub async fn analytics_batch(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
 async fn route<M: Message>(
     proxy: &CursorProxy,
     request: Request<Body>,

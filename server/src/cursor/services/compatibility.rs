@@ -89,6 +89,16 @@ pub async fn analytics_batch(
     route(&proxy, request, EmptyResponse {}).await
 }
 
+// 托管技能同步是 Cursor 启动后首次发送的必经路径：空应答 = 没有托管技能，
+// 本地规则与技能（LocalCursorRulesService / 插件技能）照常加载。实测该请求
+// 透传上游时会在 h2 透传里挂起约 226 秒，期间所有发送都停在 preparing。
+pub async fn managed_skills(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
 async fn route<M: Message>(
     proxy: &CursorProxy,
     request: Request<Body>,

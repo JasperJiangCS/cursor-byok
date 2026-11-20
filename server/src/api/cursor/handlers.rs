@@ -175,6 +175,10 @@ fn router_with_proxy(
             "/aiserver.v1.AnalyticsService/Batch",
             post(compatibility::analytics_batch),
         )
+        .route(
+            "/aiserver.v1.DashboardService/GetManagedSkills",
+            post(compatibility::managed_skills),
+        )
         .route("/auth/full_stripe_profile", get(account::stripe_profile))
         .route("/auth/stripe_profile", get(account::stripe_profile))
         .merge(tab::router())

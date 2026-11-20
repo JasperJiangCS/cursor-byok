@@ -200,6 +200,9 @@ fn is_local_path(path: &str) -> bool {
             | "/aiserver.v1.DashboardService/GetScmConnectionStatus"
             | "/aiserver.v1.BackgroundComposerService/GetGithubAccessTokenForRepos"
             | "/aiserver.v1.AnalyticsService/Batch"
+            // 托管技能同步是重启后首次发送的必经路径（AgentSkillsCursorRules
+            // Service），透传时挂起 200+ 秒、期间一切发送停在 preparing。
+            | "/aiserver.v1.DashboardService/GetManagedSkills"
             // Cursor 3.31 起的 agent 传输：旧的 RunSSE/BidiAppend 事件流被
             // BidiService 的流式端点取代（请求信封不变，仍以 BidiRequestId
             // 定位运行）。不路由本地的话这些请求会透传上游并被假 token 拒绝。

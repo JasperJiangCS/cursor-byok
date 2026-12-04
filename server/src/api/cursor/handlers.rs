@@ -12,7 +12,7 @@ use crate::{
     api::cursor::{
         bidi,
         proxy::{self, CursorProxy},
-        run_sse,
+        run_poll, run_sse,
     },
     cursor::{
         protocol::{
@@ -23,7 +23,7 @@ use crate::{
             account, analytics, commit_message, compatibility, entitlement::FreeEntitlementCache,
             knowledge, model_catalog, server_config, tab,
         },
-        transport::{TransportParent, TransportRegistry},
+        transport::{TransportParent, TransportRegistry, TransportRoute},
     },
     Result,
 };
@@ -48,7 +48,9 @@ fn router_with_proxy(
         .route("/__byok-api__/healthz", get(health))
         .route("/updates/api/update/{*rest}", any(no_update))
         .route("/updates/api/update", any(no_update))
+        .route("/extensions-control", get(extensions_control))
         .route("/agent.v1.AgentService/RunSSE", post(run_sse_handler))
+        .route("/agent.v1.AgentService/RunPoll", post(run_poll_handler))
         .route("/aiserver.v1.BidiService/BidiAppend", post(bidi_handler))
         .route(
             "/aiserver.v1.AiService/AvailableDocs",
@@ -181,6 +183,50 @@ fn router_with_proxy(
             "/aiserver.v1.DashboardService/GetManagedSkills",
             post(compatibility::managed_skills),
         )
+        .route(
+            "/aiserver.v1.AiService/NameTab",
+            post(compatibility::name_tab),
+        )
+        .route(
+            "/aiserver.v1.AiService/ServerTime",
+            post(compatibility::server_time),
+        )
+        .route(
+            "/aiserver.v1.DashboardService/GetPlanInfo",
+            post(compatibility::get_plan_info),
+        )
+        .route(
+            "/aiserver.v1.InAppAdService/GetNotices",
+            post(compatibility::get_notices),
+        )
+        .route(
+            "/aiserver.v1.MCPRegistryService/GetKnownServers",
+            post(compatibility::get_known_servers),
+        )
+        .route(
+            "/scmapi.v0.ScmService/BatchGetPullRequestForBranch",
+            post(compatibility::scm_pull_request_for_branch),
+        )
+        .route(
+            "/aiserver.v1.HealthService/StreamBidi",
+            post(unsupported_health_stream),
+        )
+        .route(
+            "/aiserver.v1.HealthService/StreamBidiSSE",
+            post(unsupported_health_stream),
+        )
+        .route(
+            "/aiserver.v1.HealthService/StreamBidiPoll",
+            post(unsupported_health_stream),
+        )
+        .route(
+            "/aiserver.v1.InferenceService/{*rest}",
+            any(inference_rejected),
+        )
+        .route(
+            "/aiserver.v1.PrivateInferenceService/{*rest}",
+            any(inference_rejected),
+        )
         .route("/auth/full_stripe_profile", get(account::stripe_profile))
         .route("/auth/stripe_profile", get(account::stripe_profile))
         .merge(tab::router())
@@ -200,11 +246,52 @@ async fn health() -> StatusCode {
 }
 
 /// Cursor 自动更新检查（`/updates/api/update/...`，Squirrel.Mac 轮询）。
-/// 204 No Content 是「无可用更新」语义：客户端不下载也不安装，版本锁定
-/// 在本机现有 Cursor。这是 BYOK 适配版本与官方发布解耦后的必要锁定，
-/// 否则一次自动升级就可能再次改变协议并使劫持失效。
+/// 204 No Content 是「无可用更新」语义：客户端不下载也不安装。
+///
+/// 这只对走本地代理的请求生效；Squirrel 的检查跑在 Electron 主进程里、
+/// 走 macOS 系统代理，通常不会到达这里。阻止自动升级靠的是
+/// `local_app::settings` 写入的 `update.mode: none`，本路由只是兜底。
 async fn no_update() -> StatusCode {
     StatusCode::NO_CONTENT
+}
+
+/// Cursor 主进程的扩展控制清单（`product.json.extensionsGallery.controlUrl`）。
+/// 上游返回的语义就是「没有恶意/被禁扩展」，与 timeout 后的本地 fallback 相同，
+/// 直接本地应答可省掉每次 3 秒的等待。该接口不带认证，也不区分官方/BYOK 用户。
+async fn extensions_control() -> Response<Body> {
+    compatibility::json_body(br#"{"malicious":[],"cursorBlocks":[]}"#)
+}
+
+/// 3.32.25 的 agent bidi 健康探测端点（HealthService）。它们不是 agent 数据流，
+/// BYOK 不实现这套探针；本地返回 404（Connect 的 Unimplemented）快速失败，
+/// 避免透传上游拿 401 后在诊断里制造噪声。
+async fn unsupported_health_stream(request: Request<Body>) -> Response<Body> {
+    tracing::debug!(
+        path = request.uri().path(),
+        "Cursor health bidi probe is not proxied by BYOK"
+    );
+    let mut response = Response::new(Body::empty());
+    *response.status_mut() = StatusCode::NOT_FOUND;
+    response
+}
+
+/// Grok build 的 InferenceService / PrivateInferenceService 走本地或网关推理，
+/// 不在 BYOK 的 HTTP 适配范围内。显式 501 + warning，避免这些请求静默透传
+/// 到 Cursor 上游后被假 token 拒绝，从而掩盖真正的适配缺口。
+async fn inference_rejected(request: Request<Body>) -> Response<Body> {
+    tracing::warn!(
+        path = request.uri().path(),
+        "Cursor inference RPC is outside BYOK's local agent path; rejected locally"
+    );
+    let mut response = Response::new(Body::from(
+        "Cursor BYOK does not serve InferenceService RPCs",
+    ));
+    *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 /// `NetworkService/IsConnected` probe. Cursor's always-local extension checks
@@ -257,6 +344,33 @@ async fn run_sse_handler(
                 Some(trace),
             )
             .await)
+        }
+    }
+}
+
+async fn run_poll_handler(
+    State(registry): State<TransportRegistry>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let (parts, body) = buffered(request).await?;
+    let request: agent::BidiPollRequest = connect::decode_unary(&body)?;
+    let request_id = request
+        .request_id
+        .as_ref()
+        .map(|id| id.request_id.clone())
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| crate::Error::Protocol("RunPoll request_id is required".into()))?;
+    let start_request = request.start_request.unwrap_or(false);
+    match registry.wait_route(&request_id).await {
+        TransportRoute::Local => run_poll::stream(&registry, &request_id, start_request).await,
+        TransportRoute::Upstream(generation) => {
+            let response = proxy::forward(
+                Extension(proxy),
+                Request::from_parts(parts, Body::from(body)),
+            )
+            .await?;
+            Ok(run_sse::upstream(registry, request_id, generation, response, None).await)
         }
     }
 }

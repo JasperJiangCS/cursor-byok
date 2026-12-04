@@ -123,7 +123,7 @@ impl CursorHarness {
         let proxy_url = proxy.url();
         let settings_applied = proxy_url
             .as_deref()
-            .map(settings::settings_match)
+            .map(settings::managed_settings_match)
             .transpose()?
             .unwrap_or(false);
         let integration = match (proxy.running(), settings_applied) {
@@ -184,7 +184,7 @@ impl CursorHarness {
         let settings_applied = proxy
             .url()
             .as_deref()
-            .map(settings::settings_match)
+            .map(settings::managed_settings_match)
             .transpose()?
             .unwrap_or(false);
         if !settings_applied {
@@ -219,11 +219,16 @@ impl CursorHarness {
             proxy.stop().await;
             return Err(error);
         }
+        if agent_host_active() {
+            tracing::warn!(
+                "Cursor agent host is active; its daemon traffic may bypass the local BYOK proxy"
+            );
+        }
         Ok(())
     }
 
     pub async fn disable(&self) -> Result<()> {
-        settings::clear_proxy_settings()?;
+        settings::clear_managed_settings()?;
         self.inner.proxy.lock().await.stop().await;
         Ok(())
     }
@@ -231,5 +236,23 @@ impl CursorHarness {
 
 async fn apply_cursor_configuration(proxy_url: &str) -> Result<()> {
     account::inject_if_missing().await?;
-    settings::write_proxy_settings(proxy_url)
+    settings::apply_managed_settings(proxy_url)
+}
+
+/// The Grok build can run a local agent-host daemon (`agent.v1.AgentHostService`).
+/// Its daemon speaks to Cursor outside the IDE's HTTP request stack, so it is not
+/// necessarily covered by the `http.proxy` setting BYOK writes. Detect it so the
+/// log states why a run may bypass local interception.
+fn agent_host_active() -> bool {
+    let base = match std::env::consts::OS {
+        "macos" => dirs::home_dir().map(|home| home.join("Library/Application Support/Cursor")),
+        "windows" => {
+            std::env::var_os("APPDATA").map(|dir| std::path::PathBuf::from(dir).join("Cursor"))
+        }
+        "linux" => dirs::home_dir().map(|home| home.join(".config/Cursor")),
+        _ => None,
+    };
+    base.map(|dir| dir.join("agent-harness").join("hosts"))
+        .and_then(|dir| std::fs::read_dir(dir).ok())
+        .is_some_and(|mut entries| entries.any(|entry| entry.is_ok()))
 }

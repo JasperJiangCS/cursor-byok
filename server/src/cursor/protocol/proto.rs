@@ -26,6 +26,14 @@ pub mod aiserver {
             pub data_binary: Vec<u8>,
         }
 
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        pub struct ServerTimeResponse {
+            #[prost(double, tag = "1")]
+            pub receive_timestamp: f64,
+            #[prost(double, tag = "2")]
+            pub transmit_timestamp: f64,
+        }
+
         /// Commit message generation request. Only the fields the local
         /// generator consumes are decoded; credentials and heavyweight context
         /// fields are intentionally left to prost's unknown-field skipping.

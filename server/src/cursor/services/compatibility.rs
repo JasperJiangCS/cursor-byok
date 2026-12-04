@@ -1,4 +1,6 @@
 //! Routes Cursor metadata calls according to the supplied authentication token.
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use axum::{
     body::{to_bytes, Body},
     extract::{Extension, Request},
@@ -8,7 +10,7 @@ use prost::Message;
 
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
-    cursor::protocol::proto::agent::v1 as agent,
+    cursor::protocol::proto::{agent::v1 as agent, aiserver::v1 as ai},
     local_app, Result,
 };
 
@@ -99,6 +101,96 @@ pub async fn managed_skills(
     route(&proxy, request, EmptyResponse {}).await
 }
 
+/// 3.32.25 首条消息后给 composer 命名；官方上游对 BYOK 假 token 返回 401，
+/// 客户端会打 `Error renaming composer on first message`。空名称 = 保持默认
+/// 标题，客户端本身就有这个 fallback。
+pub async fn name_tab(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+/// 客户端用 ServerTime 校准时钟；本地返回当前毫秒时间戳即可。
+pub async fn server_time(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as f64;
+    route(
+        &proxy,
+        request,
+        ai::ServerTimeResponse {
+            receive_timestamp: now,
+            transmit_timestamp: now,
+        },
+    )
+    .await
+}
+
+/// 套餐信息：BYOK 没有官方订阅，空应答让客户端走「无套餐」分支。
+pub async fn get_plan_info(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+/// 托管 MCP 注册表：空列表 = 没有托管服务器，本地 MCP 配置不受影响。
+pub async fn get_known_servers(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+/// Source Control 的 PR 角标查询：空应答 = 当前分支没有 PR。
+pub async fn scm_pull_request_for_branch(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    route(&proxy, request, EmptyResponse {}).await
+}
+
+/// In-app notice / outage banner 轮询。客户端在未登录路径下用 JSON，
+/// 登录路径下用 Connect protobuf，必须按请求的 content-type 回同一种格式。
+pub async fn get_notices(
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let local = local_app::request_uses_local_cursor_token(request.headers());
+    if !local {
+        return proxy::forward(Extension(proxy), request).await;
+    }
+    let json = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("application/json"));
+    consume_body(request).await?;
+    if json {
+        Ok(json_body(br#"{"notices":[]}"#))
+    } else {
+        Ok(proto(EmptyResponse {}))
+    }
+}
+
+pub(crate) fn json_body(body: &'static [u8]) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&body.len().to_string()).expect("body length is valid"),
+    );
+    response
+}
+
 async fn route<M: Message>(
     proxy: &CursorProxy,
     request: Request<Body>,
@@ -166,5 +258,13 @@ mod tests {
         assert_eq!(response.headers()[header::CONTENT_LENGTH], "0");
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn notices_json_mock_matches_the_json_client_path() {
+        let response = json_body(br#"{"notices":[]}"#);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(body.as_ref(), br#"{"notices":[]}"#);
     }
 }

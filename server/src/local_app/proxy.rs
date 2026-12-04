@@ -156,14 +156,26 @@ pub fn is_cursor_host(host: &str) -> bool {
 
 fn is_local_path(path: &str) -> bool {
     // 自动更新检查带版本号与构建哈希（/updates/api/update/<platform>/<app>/
-    // <version>/<hash>/<channel>），只能前缀匹配。返回 204 即 Squirrel.Mac 的
-    // 「无可用更新」语义：不下载、不安装，版本锁定在本机现有 Cursor。
+    // <version>/<hash>/<channel>），只能前缀匹配。走本地代理时返回 204 即
+    // Squirrel.Mac 的「无可用更新」语义。注意：Squirrel 的检查在 Electron 主
+    // 进程里走 macOS 系统代理，不经过这里；真正锁版本的是 settings.rs 写入的
+    // `update.mode: none`，本路由只覆盖碰巧把系统代理指向本代理的情况。
     if path.starts_with("/updates/api/update/") {
+        return true;
+    }
+    // Inference / private-inference RPCs belong to the Grok build's local or
+    // gateway inference paths. BYOK cannot serve them; route them locally so
+    // the handler can reject them explicitly instead of silently 401-ing at
+    // the Cursor upstream.
+    if path.starts_with("/aiserver.v1.InferenceService/")
+        || path.starts_with("/aiserver.v1.PrivateInferenceService/")
+    {
         return true;
     }
     matches!(
         path,
         "/agent.v1.AgentService/RunSSE"
+            | "/agent.v1.AgentService/RunPoll"
             | "/aiserver.v1.BidiService/BidiAppend"
             | "/aiserver.v1.AiService/AvailableDocs"
             | "/aiserver.v1.DashboardService/GetEffectiveUserPlugins"
@@ -202,11 +214,21 @@ fn is_local_path(path: &str) -> bool {
             // 托管技能同步是重启后首次发送的必经路径（AgentSkillsCursorRules
             // Service），透传时挂起 200+ 秒、期间一切发送停在 preparing。
             | "/aiserver.v1.DashboardService/GetManagedSkills"
-            // Cursor 3.31 起的 agent 传输：旧的 RunSSE/BidiAppend 事件流被
-            // BidiService 的流式端点取代（请求信封不变，仍以 BidiRequestId
-            // 定位运行）。不路由本地的话这些请求会透传上游并被假 token 拒绝。
-            | "/aiserver.v1.BidiService/StreamBidiSSE"
-            | "/aiserver.v1.BidiService/StreamBidiPoll"
+            // 3.32.25 起客户端新增/改名的低频 RPC：本地应答避免假 token 401。
+            | "/aiserver.v1.AiService/NameTab"
+            | "/aiserver.v1.AiService/ServerTime"
+            | "/aiserver.v1.DashboardService/GetPlanInfo"
+            | "/aiserver.v1.InAppAdService/GetNotices"
+            | "/aiserver.v1.MCPRegistryService/GetKnownServers"
+            | "/scmapi.v0.ScmService/BatchGetPullRequestForBranch"
+            // 主进程的扩展控制清单：3s 超时后回退为空清单，本地直接应答。
+            | "/extensions-control"
+            // 3.31+ 的 agent bidi 流式端点实际挂在 HealthService 上；
+            // 旧白名单写在 BidiService 下，永远匹配不到。这里由本地快速
+            // 返回 404，避免健康探测透传上游后 401 刷屏。
+            | "/aiserver.v1.HealthService/StreamBidi"
+            | "/aiserver.v1.HealthService/StreamBidiSSE"
+            | "/aiserver.v1.HealthService/StreamBidiPoll"
             | "/auth/full_stripe_profile"
             | "/auth/stripe_profile"
     )
@@ -240,6 +262,31 @@ mod tests {
         ] {
             assert!(is_local_path(path), "{path} must not reach Cursor upstream");
         }
+    }
+
+    /// 3.32.25 新增/改名的低频 RPC 必须本地拦截，否则假 token 会拿到 401/502。
+    #[test]
+    fn grok_build_compatibility_paths_stay_local() {
+        for path in [
+            "/aiserver.v1.AiService/NameTab",
+            "/aiserver.v1.AiService/ServerTime",
+            "/aiserver.v1.DashboardService/GetPlanInfo",
+            "/aiserver.v1.InAppAdService/GetNotices",
+            "/aiserver.v1.MCPRegistryService/GetKnownServers",
+            "/scmapi.v0.ScmService/BatchGetPullRequestForBranch",
+            "/extensions-control",
+            "/agent.v1.AgentService/RunPoll",
+            "/aiserver.v1.HealthService/StreamBidi",
+            "/aiserver.v1.HealthService/StreamBidiSSE",
+            "/aiserver.v1.HealthService/StreamBidiPoll",
+            "/aiserver.v1.InferenceService/RunInference",
+            "/aiserver.v1.PrivateInferenceService/AdmitRun",
+        ] {
+            assert!(is_local_path(path), "{path} must not reach Cursor upstream");
+        }
+        // 旧白名单把流式端点的服务名写成了 BidiService，实际不存在。
+        assert!(!is_local_path("/aiserver.v1.BidiService/StreamBidiSSE"));
+        assert!(!is_local_path("/aiserver.v1.BidiService/StreamBidiPoll"));
     }
 
     /// 自动更新检查带版本号与哈希，必须按前缀整体拦截，否则一次自动升级

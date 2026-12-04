@@ -33,6 +33,7 @@ struct RegistryInner {
     local: Mutex<HashMap<String, LocalTransport>>,
     next_local_generation: AtomicU64,
     upstream: Mutex<HashMap<String, u64>>,
+    poll_cursors: Mutex<HashMap<String, u64>>,
     route_changed: Notify,
     store: Store,
     traces: CursorTraceService,
@@ -115,6 +116,7 @@ impl TransportRegistry {
                 local: Mutex::new(HashMap::new()),
                 next_local_generation: AtomicU64::new(1),
                 upstream: Mutex::new(HashMap::new()),
+                poll_cursors: Mutex::new(HashMap::new()),
                 route_changed: Notify::new(),
                 traces: CursorTraceService::new(store.clone()),
                 conversations: ConversationRegistry::new(
@@ -205,6 +207,8 @@ impl TransportRegistry {
                 {
                     local.remove(&request_id);
                 }
+                drop(local);
+                registry.poll_cursors.lock().await.remove(&request_id);
             }
         });
         Ok(handle)
@@ -229,6 +233,30 @@ impl TransportRegistry {
 
     pub async fn upstream(&self, request_id: &str) -> bool {
         self.inner.upstream.lock().await.contains_key(request_id)
+    }
+
+    /// Next sequence number the client expects from `RunPoll` for this request.
+    /// Kept across polls because every poll is a separate HTTP request.
+    pub async fn poll_cursor(&self, request_id: &str) -> u64 {
+        self.inner
+            .poll_cursors
+            .lock()
+            .await
+            .get(request_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub async fn set_poll_cursor(&self, request_id: &str, next: u64) {
+        self.inner
+            .poll_cursors
+            .lock()
+            .await
+            .insert(request_id.into(), next);
+    }
+
+    pub async fn clear_poll_cursor(&self, request_id: &str) {
+        self.inner.poll_cursors.lock().await.remove(request_id);
     }
 
     pub async fn wait_route(&self, request_id: &str) -> TransportRoute {
@@ -260,6 +288,7 @@ impl TransportRegistry {
         self.inner.conversations.shutdown().await;
         let handles = std::mem::take(&mut *self.inner.local.lock().await);
         self.inner.upstream.lock().await.clear();
+        self.inner.poll_cursors.lock().await.clear();
         for transport in handles.into_values() {
             transport.handle.disconnect().await;
             let _ = tokio::time::timeout(

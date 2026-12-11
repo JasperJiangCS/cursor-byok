@@ -761,7 +761,12 @@ async fn run(
     let mut append_seqno = 1;
     let mut output = Output::default();
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+        // Generous per-frame deadline: a debug build summarising a 100K-token
+        // conversation can spend seconds of CPU between frames, and these tests
+        // run in parallel with every core busy on a shared CI runner. Five
+        // seconds was enough locally and still timed out on CI, so the deadline
+        // only has to be wide enough to distinguish a stall from slow work.
+        let frame = tokio::time::timeout(Duration::from_secs(60), receiver.recv())
             .await
             .unwrap()
             .unwrap();

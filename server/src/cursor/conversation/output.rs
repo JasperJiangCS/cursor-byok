@@ -299,9 +299,7 @@ impl ConversationOutput {
                     }
                     RunEvent::TextDelta(delta) => {
                         response_text.push_str(&delta);
-                        if self.context.compacting {
-                            self.handle.emit(&events::summary_delta(delta))?;
-                        } else {
+                        if !self.context.compacting {
                             presentation.text_delta(&delta);
                             self.emit_model_event(
                                 crate::provider::ModelEvent::TextDelta(delta),
@@ -587,7 +585,12 @@ impl ConversationOutput {
                             {
                                 Ok(checkpoint) => {
                                     context_tokens = checkpoint_context_tokens(&checkpoint);
-                                    compaction_checkpoint = Some(checkpoint);
+                                    if self.context.compacting {
+                                        self.handle
+                                            .emit(&events::summary_delta(summary.clone()))?;
+                                        compaction_checkpoint = Some(checkpoint);
+                                    }
+
                                     state.barrier.complete(Ok(()));
                                 }
                                 Err(error) => {

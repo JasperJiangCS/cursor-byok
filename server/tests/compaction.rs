@@ -170,6 +170,7 @@ async fn summarize_replaces_model_history_and_preserves_cursor_history() {
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
     assert!(requests[1].prompt.tools.is_empty());
+    assert_eq!(requests[1].model.max_output_tokens, Some(16_384));
     assert!(requests[1]
         .prompt
         .instructions
@@ -289,6 +290,13 @@ async fn automatic_compaction_preflights_provider_input_and_records_rebuilt_toke
         .find(|tokens| *tokens > 0 && *tokens < 100_000)
         .expect("compacted checkpoint must record rebuilt context tokens");
     assert!(compacted_tokens < 90_000);
+
+    let compacted = second.checkpoints.last().unwrap();
+    let archive_id = compacted.summary_archive.as_ref().unwrap();
+    let archive =
+        pb::ConversationSummaryArchive::decode(second.blobs[archive_id].as_slice()).unwrap();
+    let summary_root = &second.blobs[&archive.summary_message];
+    assert!(String::from_utf8_lossy(summary_root).contains("<conversation_summary>"));
 
     let requests = provider.requests();
     assert_eq!(requests.len(), 3);
@@ -472,6 +480,70 @@ async fn irreducibly_oversized_current_input_fails_before_provider_dispatch() {
     assert!(provider.requests().is_empty());
     assert_eq!(output.summary_started, 0);
     assert_eq!(output.summary_completed, 0);
+}
+
+#[tokio::test]
+async fn incomplete_automatic_summary_preserves_the_previous_history() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let model = store
+        .create_model(&windowed_model("incomplete-summary", Some(100_000)))
+        .await
+        .unwrap();
+    let provider = fake_provider::FakeProvider::default();
+    provider.push(text_response("original answer", 4_000, 6));
+    provider.push_error(cursor_server::Error::Provider(
+        "OpenAI 400 Bad Request: context_length_exceeded".into(),
+    ));
+    let mut incomplete = text_response("incomplete summary", 4_000, 6);
+    *incomplete.last_mut().unwrap() = ModelEvent::Done(FinishReason::Length);
+    provider.push(incomplete);
+    provider.push(text_response("unexpected continuation", 500, 10));
+    let assets = PromptAssets::load(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("prompt/cursor")
+            .as_path(),
+    )
+    .unwrap();
+    let registry = TransportRegistry::new(
+        store.clone(),
+        Arc::new(provider.clone()),
+        PromptCompiler::new(assets),
+    );
+    let first = run(
+        &registry,
+        "incomplete-first",
+        user_request(
+            "incomplete-conversation",
+            "first",
+            "original question",
+            &model.model_hash,
+            None,
+        ),
+    )
+    .await;
+    let second = run(
+        &registry,
+        "incomplete-second",
+        user_request(
+            "incomplete-conversation",
+            "second",
+            "current question",
+            &model.model_hash,
+            first.checkpoints.last().cloned(),
+        ),
+    )
+    .await;
+    assert_eq!(second.summary_started, 1);
+    assert_eq!(second.summary_completed, 0);
+    assert_eq!(provider.requests().len(), 3);
+    let history = store
+        .load_current_messages(&ConversationId::new("incomplete-conversation"))
+        .await
+        .unwrap();
+    let history = serde_json::to_string(&history).unwrap();
+    assert!(history.contains("original answer"));
+    assert!(history.contains("current question"));
+    assert!(!history.contains("incomplete summary"));
 }
 
 fn windowed_model(model_id: &str, context_window_tokens: Option<u64>) -> ModelConfigInput {

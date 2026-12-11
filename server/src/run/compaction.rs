@@ -67,9 +67,6 @@ pub(super) fn is_context_overflow(message: &str) -> bool {
 ///    summarizer to accept a prompt that is already over the limit and the
 ///    call fails with "prompt is too long".
 ///
-/// Either failure falls back to the truncated summary, which is usually still
-/// too large, so the conversation stays over its window and cannot recover.
-///
 /// Trimming keeps the most recent turns and only ever cuts at a user-message
 /// boundary, so an assistant tool call is never separated from its results.
 pub(super) fn compaction_history(
@@ -81,6 +78,24 @@ pub(super) fn compaction_history(
         "compaction:instruction",
         INSTRUCTIONS,
     )
+}
+
+pub(super) fn prepare_history(
+    history: Vec<ProjectedMessage>,
+    context_window: Option<u64>,
+) -> (Vec<ProjectedMessage>, bool) {
+    let first = history.first().map(|message| message.message_id.clone());
+    let retained = compaction_history(history, context_window);
+    let omitted = first.as_deref() != retained.first().map(|message| message.message_id.as_str());
+    (retained, omitted)
+}
+
+pub(super) fn describe_coverage(summary: String, omitted_history: bool) -> String {
+    if omitted_history {
+        format!("[Earlier turns were omitted from the summary input because of the context limit.]\n{summary}")
+    } else {
+        summary
+    }
 }
 
 fn trim_to_context(

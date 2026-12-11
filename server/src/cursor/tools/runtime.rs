@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use crate::{
     cursor::protocol::proto::agent::v1 as pb,
     model::{SubagentKind, ToolCall},
+    store::GeneralPurposeModelMode,
     Error, Result,
 };
 
@@ -48,6 +49,7 @@ pub struct ExecContext {
     pub root_conversation_id: String,
     pub default_subagent_model: pb::RequestedModel,
     pub subagent_model_overrides: Vec<(SubagentKind, SubagentModelOverride)>,
+    pub general_purpose_model_mode: GeneralPurposeModelMode,
     pub terminals_folder: String,
     pub admin_command_denylist: Vec<String>,
     pub mcp_routes: HashMap<(String, String), McpRoute>,
@@ -71,18 +73,12 @@ pub enum SubagentModelOverride {
 pub(crate) const TASK_MODEL_VARIANT: &str = "cursor_model_variant";
 
 impl ExecContext {
-    fn task_override(&self, call: &ToolCall) -> Option<&SubagentModelOverride> {
-        let name = call
-            .arguments
-            .get("subagent_type")
-            .and_then(serde_json::Value::as_str);
+    fn task_override(&self, name: Option<&str>) -> Option<&SubagentModelOverride> {
         self.subagent_model_overrides
             .iter()
             .find_map(|(kind, selection)| {
                 let matches = match kind {
-                    SubagentKind::GeneralPurpose => {
-                        matches!(name, None | Some("" | "generalPurpose"))
-                    }
+                    SubagentKind::GeneralPurpose => is_general_purpose(name),
                     SubagentKind::Named(kind) => name == Some(kind.as_str()),
                 };
                 matches.then_some(selection)
@@ -92,34 +88,48 @@ impl ExecContext {
     pub fn task_disabled(&self, call: &ToolCall) -> bool {
         call.name.eq_ignore_ascii_case("Task")
             && matches!(
-                self.task_override(call),
+                self.task_override(task_type(call)),
                 Some(SubagentModelOverride::Disabled)
             )
     }
 
     pub(crate) fn task_model(&self, call: &ToolCall) -> pb::RequestedModel {
-        match self.task_override(call) {
-            Some(SubagentModelOverride::Explicit(model)) => model.clone(),
+        let name = task_type(call);
+        match self.task_override(name) {
+            Some(SubagentModelOverride::Explicit(model)) => return model.clone(),
             Some(SubagentModelOverride::Inherit | SubagentModelOverride::Disabled) => {
-                self.default_subagent_model.clone()
+                return self.default_subagent_model.clone();
             }
-            None => {
-                let requested = call
-                    .arguments
-                    .get("model")
-                    .and_then(serde_json::Value::as_str);
-                match requested {
-                    None | Some("inherit") => self.default_subagent_model.clone(),
-                    Some(id) if id == self.default_subagent_model.model_id => {
-                        self.default_subagent_model.clone()
-                    }
-                    Some(id) => pb::RequestedModel {
-                        model_id: id.into(),
-                        ..Default::default()
-                    },
+            None => {}
+        }
+        let requested = call
+            .arguments
+            .get("model")
+            .and_then(serde_json::Value::as_str);
+        if let Some(id) = requested.filter(|id| *id != "inherit") {
+            return if id == self.default_subagent_model.model_id {
+                self.default_subagent_model.clone()
+            } else {
+                pb::RequestedModel {
+                    model_id: id.into(),
+                    ..Default::default()
                 }
+            };
+        }
+        if self.general_purpose_model_mode == GeneralPurposeModelMode::FollowExplore
+            && is_general_purpose(name)
+            && !call
+                .arguments
+                .get("resume")
+                .is_some_and(serde_json::Value::is_string)
+        {
+            if let Some(SubagentModelOverride::Explicit(model)) =
+                self.task_override(Some("explore"))
+            {
+                return model.clone();
             }
         }
+        self.default_subagent_model.clone()
     }
 
     pub fn prepare_call(&self, call: &ToolCall) -> Result<ToolCall> {
@@ -135,13 +145,22 @@ impl ExecContext {
         if model.model_id.is_empty() {
             return Err(Error::Protocol("Task has no model".into()));
         }
-        arguments.remove(TASK_MODEL_VARIANT);
-        if let Some(variant) = task_model_variant(&model) {
-            arguments.insert(TASK_MODEL_VARIANT.into(), variant.into());
-        }
-        arguments.insert("model".into(), model.model_id.into());
+        // Keep the original Task model argument for execution. The card needs
+        // the resolved variant, but using it as input would change precedence.
+        let variant = task_model_variant(&model).unwrap_or(model.model_id);
+        arguments.insert(TASK_MODEL_VARIANT.into(), variant.into());
         Ok(prepared)
     }
+}
+
+fn task_type(call: &ToolCall) -> Option<&str> {
+    call.arguments
+        .get("subagent_type")
+        .and_then(serde_json::Value::as_str)
+}
+
+fn is_general_purpose(name: Option<&str>) -> bool {
+    matches!(name, None | Some("" | "generalPurpose"))
 }
 
 fn task_model_variant(model: &pb::RequestedModel) -> Option<String> {

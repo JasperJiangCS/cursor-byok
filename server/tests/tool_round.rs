@@ -26,6 +26,7 @@ use cursor_server::{
     },
     provider::{FinishReason, ModelEvent},
     run::consume_model_cycle,
+    store::GeneralPurposeModelMode,
 };
 use prost::Message;
 use serde_json::json;
@@ -52,6 +53,7 @@ fn exec_context() -> ExecContext {
             ..Default::default()
         },
         subagent_model_overrides: Vec::new(),
+        general_purpose_model_mode: GeneralPurposeModelMode::Inherit,
         terminals_folder: "/tmp/terminals".into(),
         admin_command_denylist: Vec::new(),
         mcp_routes: std::collections::HashMap::new(),
@@ -779,6 +781,111 @@ fn task_launch_keeps_the_model_variant_in_execution_and_on_the_card() {
     assert!(context.task_disabled(&task));
     task.arguments = json!({"subagent_type": "generalPurpose"});
     assert!(!context.task_disabled(&task));
+}
+
+#[test]
+fn general_purpose_can_follow_explore_without_changing_task_type() {
+    let selection = |effort: &str, fast: &str| pb::RequestedModel {
+        model_id: "sol".into(),
+        parameters: [("context", "512000"), ("reasoning", effort), ("fast", fast)]
+            .into_iter()
+            .map(|(id, value)| pb::requested_model::ModelParameterValue {
+                id: id.into(),
+                value: value.into(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut context = exec_context();
+    let parent = selection("high", "false");
+    let explore = selection("low", "true");
+    context.default_subagent_model = parent.clone();
+    let explore_kind = SubagentKind::Named("explore".into());
+    context.subagent_model_overrides = vec![(
+        explore_kind.clone(),
+        SubagentModelOverride::Explicit(explore.clone()),
+    )];
+    let task = |arguments| {
+        let mut task = call("task", "Task");
+        task.arguments = arguments;
+        task.arguments["description"] = json!("Inspect");
+        task.arguments["prompt"] = json!("Inspect");
+        task
+    };
+    let general = task(json!({"subagent_type": "generalPurpose", "model": "inherit"}));
+    let check = |context: &ExecContext,
+                 task: &ToolCall,
+                 expected: &pb::RequestedModel,
+                 card_model: &str| {
+        let prepared = context.prepare_call(task).unwrap();
+        let message = codec::request(1, &prepared, context).unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
+        else {
+            panic!("expected ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message else {
+            panic!("expected SubagentArgs");
+        };
+        assert_eq!(
+            args.subagent_type,
+            task.arguments["subagent_type"].as_str().unwrap_or_default()
+        );
+        assert_eq!(args.model_id, expected.model_id);
+        assert_eq!(args.model_parameters, expected.parameters);
+        let rendered = codec::render_tool_call(&prepared, false).unwrap();
+        let Some(pb::tool_call::Tool::TaskToolCall(card)) = rendered.tool else {
+            panic!("expected TaskToolCall");
+        };
+        assert_eq!(card.args.unwrap().model.as_deref(), Some(card_model));
+    };
+    check(&context, &general, &parent, "sol-512000-high");
+    context.general_purpose_model_mode = GeneralPurposeModelMode::FollowExplore;
+    check(&context, &general, &explore, "sol-512000-low-fast");
+    check(&context, &task(json!({})), &explore, "sol-512000-low-fast");
+    check(
+        &context,
+        &task(json!({"subagent_type":"shell"})),
+        &parent,
+        "sol-512000-high",
+    );
+    check(
+        &context,
+        &task(json!({"subagent_type":"generalPurpose", "resume":"existing"})),
+        &parent,
+        "sol-512000-high",
+    );
+    check(
+        &context,
+        &task(json!({"subagent_type":"generalPurpose", "model":"other"})),
+        &pb::RequestedModel {
+            model_id: "other".into(),
+            ..Default::default()
+        },
+        "other",
+    );
+    context
+        .subagent_model_overrides
+        .push((SubagentKind::GeneralPurpose, SubagentModelOverride::Inherit));
+    check(&context, &general, &parent, "sol-512000-high");
+    let explicit = selection("medium", "false");
+    context.subagent_model_overrides[1].1 = SubagentModelOverride::Explicit(explicit.clone());
+    check(
+        &context,
+        &task(json!({"subagent_type":"generalPurpose", "model":"other"})),
+        &explicit,
+        "sol-512000-medium",
+    );
+    context.subagent_model_overrides.pop();
+    for override_mode in [
+        SubagentModelOverride::Inherit,
+        SubagentModelOverride::Disabled,
+    ] {
+        context.subagent_model_overrides[0].1 = override_mode;
+        assert!(!context.task_disabled(&general));
+        check(&context, &general, &parent, "sol-512000-high");
+    }
+    context.subagent_model_overrides.clear();
+    check(&context, &general, &parent, "sol-512000-high");
 }
 
 #[tokio::test]

@@ -8,6 +8,7 @@ use super::{now_ms, Store};
 const PORT_SETTINGS_KEY: &str = "network_ports";
 const PROXY_SETTINGS_KEY: &str = "outbound_proxy";
 const TAB_SETTINGS_KEY: &str = "cursor_tab";
+const GENERAL_PURPOSE_MODEL_MODE_KEY: &str = "general_purpose_model_mode";
 const INSTALLATION_ID_KEY: &str = "installation_id";
 const DESKTOP_SETTINGS_KEY: &str = "desktop_lifecycle";
 const COMMIT_SETTINGS_KEY: &str = "commit_settings";
@@ -230,7 +231,42 @@ fn read_proxy_settings(value: &str) -> ProxySettingsSecret {
     })
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeneralPurposeModelMode {
+    #[default]
+    Inherit,
+    FollowExplore,
+}
+
 impl Store {
+    pub async fn general_purpose_model_mode(&self) -> Result<GeneralPurposeModelMode> {
+        let value = sqlx::query_scalar::<_, String>(
+            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+        )
+        .bind(GENERAL_PURPOSE_MODEL_MODE_KEY)
+        .fetch_optional(&self.pool)
+        .await?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or_else(|| Ok(GeneralPurposeModelMode::default()))
+    }
+
+    pub async fn set_general_purpose_model_mode(
+        &self,
+        mode: GeneralPurposeModelMode,
+    ) -> Result<GeneralPurposeModelMode> {
+        let value = serde_json::to_string(&mode)?;
+        let _write = self.writes.lock().await;
+        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
+            .bind(GENERAL_PURPOSE_MODEL_MODE_KEY)
+            .bind(value)
+            .bind(now_ms())
+            .execute(&self.pool)
+            .await?;
+        Ok(mode)
+    }
+
     pub async fn external_api_settings(&self) -> Result<ExternalApiSettings> {
         let value = sqlx::query_scalar::<_, String>(
             "SELECT value_json FROM service_settings WHERE setting_key = ?",

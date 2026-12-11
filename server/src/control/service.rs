@@ -28,8 +28,9 @@ use crate::{
     plugin::{PluginDescriptor, PluginRegistry, PluginRuntime, PluginRuntimeStatus},
     provider::{is_valid_response_event, ModelEvent, Provider},
     store::{
-        CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings, ProxySettings,
-        ProxySettingsInput, StatisticsStorage, Store, TabSettings, TokenPricingSettings,
+        CommitSettings, DesktopSettings, ExternalApiSettings, GeneralPurposeModelMode,
+        PortSettings, ProxySettings, ProxySettingsInput, StatisticsStorage, Store, TabSettings,
+        TokenPricingSettings,
     },
     Error, Result,
 };
@@ -749,6 +750,17 @@ impl ControlService {
         let settings = self.store.set_proxy_settings(settings).await?;
         self.clients.invalidate().await;
         Ok(settings)
+    }
+
+    pub async fn general_purpose_model_mode(&self) -> Result<GeneralPurposeModelMode> {
+        self.store.general_purpose_model_mode().await
+    }
+
+    pub async fn set_general_purpose_model_mode(
+        &self,
+        mode: GeneralPurposeModelMode,
+    ) -> Result<GeneralPurposeModelMode> {
+        self.store.set_general_purpose_model_mode(mode).await
     }
 
     pub async fn tab_settings(&self) -> Result<TabSettings> {

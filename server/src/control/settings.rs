@@ -8,9 +8,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use crate::store::{
-    CommitPromptLocale, CommitSettings, DesktopSettings, ExternalApiSettings, PortSettings,
-    ProxySettings, ProxySettingsInput, StatisticsStorage, StatisticsStorageScope, TabSettings,
-    TokenPricingSettings,
+    CommitPromptLocale, CommitSettings, DesktopSettings, ExternalApiSettings,
+    GeneralPurposeModelMode, PortSettings, ProxySettings, ProxySettingsInput, StatisticsStorage,
+    StatisticsStorageScope, TabSettings, TokenPricingSettings,
 };
 
 use super::{ControlService, ObservabilitySettings};
@@ -81,6 +81,19 @@ pub async fn update_proxy(
     Json(settings): Json<ProxySettingsInput>,
 ) -> Result<Json<ProxySettings>> {
     Ok(Json(service.set_proxy_settings(settings).await?))
+}
+
+pub async fn get_general_purpose_model_mode(
+    State(service): State<ControlService>,
+) -> Result<Json<GeneralPurposeModelMode>> {
+    Ok(Json(service.general_purpose_model_mode().await?))
+}
+
+pub async fn update_general_purpose_model_mode(
+    State(service): State<ControlService>,
+    Json(mode): Json<GeneralPurposeModelMode>,
+) -> Result<Json<GeneralPurposeModelMode>> {
+    Ok(Json(service.set_general_purpose_model_mode(mode).await?))
 }
 
 pub async fn get_tab(State(service): State<ControlService>) -> Result<Json<TabSettings>> {

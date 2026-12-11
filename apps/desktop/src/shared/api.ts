@@ -145,6 +145,8 @@ export interface ProxySettingsInput {
 
 export type TabMode = "public" | "direct" | "custom";
 
+export type GeneralPurposeModelMode = "inherit" | "follow_explore";
+
 export interface TabSettings {
   mode: TabMode;
   address: string;
@@ -552,6 +554,8 @@ export const api = {
   clearStatisticsStorage: (scope: StatisticsStorageScope) => request<StatisticsStorage>("/settings/storage/statistics", { method: "DELETE", body: JSON.stringify({ scope }) }),
   proxySettings: () => request<ProxySettings>("/settings/proxy"),
   setProxySettings: (settings: ProxySettingsInput) => request<ProxySettings>("/settings/proxy", { method: "PUT", body: JSON.stringify(settings) }),
+  generalPurposeModelMode: () => request<GeneralPurposeModelMode>("/settings/general-purpose-model"),
+  setGeneralPurposeModelMode: (mode: GeneralPurposeModelMode) => request<GeneralPurposeModelMode>("/settings/general-purpose-model", { method: "PUT", body: JSON.stringify(mode) }),
   tabSettings: () => request<TabSettings>("/settings/tab"),
   setTabSettings: (settings: TabSettings) => request<TabSettings>("/settings/tab", { method: "PUT", body: JSON.stringify(settings) }),
   desktopSettings: () => request<DesktopSettings>("/settings/desktop"),

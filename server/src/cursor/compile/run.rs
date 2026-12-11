@@ -17,7 +17,7 @@ use crate::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
         PromptSpec, Role, RunAction, RunId, RunKind, SubagentKind,
     },
-    store::{BlobId, Store},
+    store::{BlobId, GeneralPurposeModelMode, Store},
     Error, Result,
 };
 
@@ -318,6 +318,7 @@ pub(crate) async fn prepare(
         &conversation_id,
         model::inherited_selection(request, &model),
         subagent_model_overrides,
+        store.general_purpose_model_mode().await?,
     );
     Ok((
         PreparedRun {
@@ -572,6 +573,7 @@ fn exec_context(
     conversation_id: &ConversationId,
     default_subagent_model: pb::RequestedModel,
     overrides: Vec<(SubagentKind, SubagentModelOverride)>,
+    general_purpose_model_mode: GeneralPurposeModelMode,
 ) -> ExecContext {
     ExecContext {
         conversation_id: conversation_id.to_string(),
@@ -581,6 +583,7 @@ fn exec_context(
             .unwrap_or_else(|| conversation_id.to_string()),
         default_subagent_model,
         subagent_model_overrides: overrides,
+        general_purpose_model_mode,
         terminals_folder: request_context
             .env
             .as_ref()

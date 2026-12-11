@@ -81,6 +81,28 @@ async fn setup() -> (
 }
 
 #[tokio::test]
+async fn management_settings_persist_general_purpose_model_mode() {
+    let (router, _, store, _directory) = setup().await;
+    let path = "/__byok-api__/api/settings/general-purpose-model";
+    for (method, input, expected) in [
+        ("GET", json!(null), "inherit"),
+        ("PUT", json!("follow_explore"), "follow_explore"),
+        ("GET", json!(null), "follow_explore"),
+        ("PUT", json!("inherit"), "inherit"),
+    ] {
+        let (status, body) = send(router.clone(), method, path, None, input).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), expected);
+    }
+    let (status, _) = send(router, "PUT", path, None, json!("invalid")).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        store.general_purpose_model_mode().await.unwrap(),
+        cursor_server::store::GeneralPurposeModelMode::Inherit
+    );
+}
+
+#[tokio::test]
 async fn management_settings_enable_the_external_route_without_restart() {
     let (router, _provider, _store, _directory) = setup().await;
     let (status, body) = send(

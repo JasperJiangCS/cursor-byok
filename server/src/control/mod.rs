@@ -209,6 +209,10 @@ pub fn api_router(service: ControlService) -> Router {
             get(settings::get_proxy).put(settings::update_proxy),
         )
         .route(
+            "/__byok-api__/api/settings/general-purpose-model",
+            get(settings::get_general_purpose_model_mode).put(settings::update_general_purpose_model_mode),
+        )
+        .route(
             "/__byok-api__/api/settings/tab",
             get(settings::get_tab).put(settings::update_tab),
         )

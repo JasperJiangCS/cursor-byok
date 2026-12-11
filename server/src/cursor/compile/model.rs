@@ -35,6 +35,54 @@ pub fn requested_model(request: &pb::AgentRunRequest) -> Result<ModelSpec> {
     Ok(model)
 }
 
+pub(super) fn inherited_selection(
+    request: &pb::AgentRunRequest,
+    effective: &ModelSpec,
+) -> pb::RequestedModel {
+    let mut selection = request
+        .requested_model
+        .clone()
+        .unwrap_or_else(|| pb::RequestedModel {
+            model_id: effective.model_id.clone(),
+            max_mode: request
+                .model_details
+                .as_ref()
+                .and_then(|details| details.max_mode)
+                .unwrap_or(false),
+            ..Default::default()
+        });
+    // Carry the defaults already applied to this run. Cursor uses its own
+    // model preferences to fill in fields absent from a new subagent selection.
+    let mut add_default = |ids: &[&str], value: Option<String>| {
+        if let Some(value) = value {
+            if !selection
+                .parameters
+                .iter()
+                .any(|param| ids.contains(&param.id.as_str()))
+            {
+                selection
+                    .parameters
+                    .push(pb::requested_model::ModelParameterValue {
+                        id: ids[0].into(),
+                        value,
+                    });
+            }
+        }
+    };
+    add_default(
+        &["context"],
+        effective
+            .context_window_tokens
+            .map(crate::cursor::services::model_catalog::context_value),
+    );
+    add_default(&["reasoning", "effort"], effective.reasoning.effort.clone());
+    add_default(
+        &["fast"],
+        Some((effective.latency == ModelLatency::Fast).to_string()),
+    );
+    selection
+}
+
 pub fn overrides(
     request: &pb::AgentRunRequest,
 ) -> Result<Vec<(SubagentKind, SubagentModelOverride)>> {
@@ -137,6 +185,34 @@ fn parse_bool(parameter: &pb::requested_model::ModelParameterValue) -> Result<bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inheritance_keeps_effective_parent_defaults_and_explicit_parameters() {
+        let request = pb::AgentRunRequest {
+            requested_model: Some(pb::RequestedModel {
+                model_id: "test-model".into(),
+                parameters: vec![pb::requested_model::ModelParameterValue {
+                    id: "fast".into(),
+                    value: "true".into(),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut effective = requested_model(&request).unwrap();
+        // Simulate the defaults applied by ModelConfig::configure.
+        effective.context_window_tokens = Some(200_000);
+        effective.reasoning.effort = Some("high".into());
+        effective.reasoning.enabled = true;
+
+        let inherited = inherited_selection(&request, &effective);
+        assert!(inherited
+            .parameters
+            .iter()
+            .any(|param| { param.id == "context" && param.value == "200k" }));
+        let child_model = from_requested(&inherited, None).unwrap();
+        assert_eq!(child_model, effective);
+    }
 
     #[test]
     fn ignores_unknown_cursor_model_parameters() {

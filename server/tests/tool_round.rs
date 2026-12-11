@@ -730,25 +730,29 @@ fn task_launch_keeps_the_model_variant_in_execution_and_on_the_card() {
         ..Default::default()
     };
     let mut context = exec_context();
-    context.default_subagent_model = selection("parent", "low");
+    context.default_subagent_model = selection("parent", "high");
     context.subagent_model_overrides = vec![
         (
             SubagentKind::Named("explore".into()),
-            SubagentModelOverride::Explicit(selection("explore-model", "medium")),
+            SubagentModelOverride::Explicit(selection("parent", "low")),
         ),
+        (SubagentKind::GeneralPurpose, SubagentModelOverride::Inherit),
         (
             SubagentKind::Named("disabled-agent".into()),
             SubagentModelOverride::Disabled,
         ),
     ];
 
-    for (kind, model, effort) in [
-        ("ci-investigator", "parent", "low"),
-        ("explore", "explore-model", "medium"),
+    for (kind, requested_model, model, effort) in [
+        ("ci-investigator", "inherit", "parent", "high"),
+        ("generalPurpose", "other", "parent", "high"),
+        ("explore", "other", "parent", "low"),
     ] {
         let mut task = call("task", "Task");
-        task.arguments =
-            json!({"subagent_type": kind, "prompt": "Inspect", "description": "Inspect"});
+        task.arguments = json!({
+            "subagent_type": kind, "model": requested_model,
+            "prompt": "Inspect", "description": "Inspect"
+        });
         let prepared = context.prepare_call(&task).unwrap();
         let message = codec::request(1, &prepared, &context).unwrap();
         let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message

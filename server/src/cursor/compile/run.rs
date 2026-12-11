@@ -316,7 +316,7 @@ pub(crate) async fn prepare(
         request,
         &request_context,
         &conversation_id,
-        &model.model_id,
+        model::inherited_selection(request, &model),
         subagent_model_overrides,
     );
     Ok((
@@ -570,7 +570,7 @@ fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
     conversation_id: &ConversationId,
-    model_id: &str,
+    default_subagent_model: pb::RequestedModel,
     overrides: Vec<(SubagentKind, SubagentModelOverride)>,
 ) -> ExecContext {
     ExecContext {
@@ -579,12 +579,7 @@ fn exec_context(
             .conversation_group_id
             .clone()
             .unwrap_or_else(|| conversation_id.to_string()),
-        default_subagent_model: request.requested_model.clone().unwrap_or_else(|| {
-            pb::RequestedModel {
-                model_id: model_id.into(),
-                ..Default::default()
-            }
-        }),
+        default_subagent_model,
         subagent_model_overrides: overrides,
         terminals_folder: request_context
             .env

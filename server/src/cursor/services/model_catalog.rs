@@ -229,6 +229,13 @@ const EFFORTS: [(&str, &str); 5] = [
 ];
 const DEFAULT_CONTEXT: &str = "200k";
 
+pub(crate) fn context_value(tokens: u64) -> String {
+    CONTEXTS
+        .iter()
+        .find(|(value, _)| parse_token_count(value) == Some(tokens))
+        .map_or_else(|| tokens.to_string(), |(value, _)| (*value).to_owned())
+}
+
 fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
     let mut contexts = CONTEXTS
         .into_iter()
@@ -452,17 +459,10 @@ fn unary_payload(body: &Bytes) -> Result<(bool, &[u8])> {
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
     let contexts = context_options(model.context_window_tokens);
-    // 默认变体跟随用户在模型配置里设置的上下文档位与思考强度：
-    // Cursor 的"继承父会话模型"与下拉框初始值都取目录里的默认变体，
-    // 之前写死 200k/high，导致子代理只继承模型名、参数回落默认档。
+    // The default picker variant comes from the BYOK model configuration.
     let default_context = model
         .context_window_tokens
-        .and_then(|tokens| {
-            contexts
-                .iter()
-                .find(|(value, _)| parse_token_count(value) == Some(tokens))
-                .map(|(value, _)| value.clone())
-        })
+        .map(context_value)
         .unwrap_or_else(|| DEFAULT_CONTEXT.to_owned());
     let default_effort = model
         .reasoning_effort
@@ -601,8 +601,7 @@ fn model_parameters(
     parameters
 }
 
-/// 目录默认变体的参数:context 档位与思考强度。Cursor 的"继承父会话模型"
-/// 与下拉框初始值都取默认变体,因此这里必须跟随用户在模型配置里的设置。
+/// Defaults advertised for a model when Cursor has no explicit picker selection.
 struct VariantDefaults<'a> {
     context: &'a str,
     effort: Option<&'a str>,

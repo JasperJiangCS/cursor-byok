@@ -6,6 +6,7 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         tools::{
             codec, edit,
+            runtime::TASK_MODEL_VARIANT,
             tool_call_result::{self as tool_result, ToolCompletion},
         },
     },
@@ -441,7 +442,7 @@ pub fn render_tool_call(call: &ToolCall, completed: bool) -> Result<pb::ToolCall
                 description: string("description"),
                 prompt: string("prompt"),
                 subagent_type: Some(subagent_type(&string("subagent_type"))),
-                model: optional("model"),
+                model: optional(TASK_MODEL_VARIANT).or_else(|| optional("model")),
                 resume: optional("resume"),
                 agent_id: None,
                 attachments: call

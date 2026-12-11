@@ -1,10 +1,8 @@
 //! Resolves Cursor model selections to configured provider models.
 use crate::{
     cursor::protocol::proto::agent::v1 as pb,
-    model::{
-        parse_token_count, ModelLatency, ModelSpec, ReasoningSpec, SubagentKind,
-        SubagentModelOverride,
-    },
+    cursor::tools::runtime::SubagentModelOverride,
+    model::{parse_token_count, ModelLatency, ModelSpec, ReasoningSpec, SubagentKind},
     Error, Result,
 };
 
@@ -51,7 +49,7 @@ pub fn overrides(
                     if model.model_id == "default" {
                         SubagentModelOverride::Inherit
                     } else {
-                        SubagentModelOverride::Explicit(from_requested(model, None)?)
+                        SubagentModelOverride::Explicit(model.clone())
                     }
                 }
                 Some(Selection::Inherit(true)) => SubagentModelOverride::Inherit,

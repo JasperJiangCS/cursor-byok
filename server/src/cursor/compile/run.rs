@@ -11,11 +11,11 @@ use crate::{
         protocol::proto::agent::v1 as pb,
         services::blob_sync::BlobSynchronizer,
         services::context_sync::RequestContextSynchronizer,
-        tools::runtime::{ExecContext, SubagentModel},
+        tools::runtime::{ExecContext, SubagentModelOverride},
     },
     model::{
         CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
-        PromptSpec, Role, RunAction, RunId, RunKind,
+        PromptSpec, Role, RunAction, RunId, RunKind, SubagentKind,
     },
     store::{BlobId, Store},
     Error, Result,
@@ -145,12 +145,7 @@ pub(crate) async fn prepare(
     }
     let dynamic = context::dynamic_mcp(request, &request_context)?;
     let subagent_model_overrides = model::overrides(request)?;
-    let subagents_disabled = subagent_model_overrides
-        .first()
-        .is_some_and(|(_, selection)| {
-            matches!(selection, crate::model::SubagentModelOverride::Disabled)
-        });
-    let mut checkpoint_prompt = compiler.prompt_spec(
+    let checkpoint_prompt = compiler.prompt_spec(
         checkpoint_mode,
         &model,
         &dynamic
@@ -159,9 +154,6 @@ pub(crate) async fn prepare(
             .collect::<Vec<_>>(),
         request.suppress_subagent_progress_update_tool == Some(true),
     )?;
-    if subagents_disabled {
-        checkpoint_prompt.tools.retain(|tool| tool.name != "Task");
-    }
     let prompt = if compacting {
         compiler.prompt_spec(Mode::Compaction, &model, &[], false)?
     } else {
@@ -325,8 +317,7 @@ pub(crate) async fn prepare(
         &request_context,
         &conversation_id,
         &model.model_id,
-        subagents_disabled,
-        &subagent_model_overrides,
+        subagent_model_overrides,
     );
     Ok((
         PreparedRun {
@@ -580,29 +571,21 @@ fn exec_context(
     request_context: &pb::RequestContext,
     conversation_id: &ConversationId,
     model_id: &str,
-    subagents_disabled: bool,
-    overrides: &[(
-        crate::model::SubagentKind,
-        crate::model::SubagentModelOverride,
-    )],
+    overrides: Vec<(SubagentKind, SubagentModelOverride)>,
 ) -> ExecContext {
-    let subagent_model = overrides.first().map(|(_, value)| match value {
-        crate::model::SubagentModelOverride::Explicit(model) => {
-            SubagentModel::Model(model.model_id.clone())
-        }
-        crate::model::SubagentModelOverride::Inherit => SubagentModel::Model(model_id.into()),
-        crate::model::SubagentModelOverride::Disabled => SubagentModel::Disabled,
-    });
     ExecContext {
         conversation_id: conversation_id.to_string(),
         root_conversation_id: request
             .conversation_group_id
             .clone()
             .unwrap_or_else(|| conversation_id.to_string()),
-        default_subagent_model: model_id.into(),
-        subagent_model,
-        allow_subagents: request.subagent_type_name.is_none() && !subagents_disabled,
-        subagents_disabled,
+        default_subagent_model: request.requested_model.clone().unwrap_or_else(|| {
+            pb::RequestedModel {
+                model_id: model_id.into(),
+                ..Default::default()
+            }
+        }),
+        subagent_model_overrides: overrides,
         terminals_folder: request_context
             .env
             .as_ref()

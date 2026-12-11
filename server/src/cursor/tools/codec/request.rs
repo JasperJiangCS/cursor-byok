@@ -133,6 +133,7 @@ pub fn request(id: u32, call: &ToolCall, context: &ExecContext) -> Result<pb::Ag
             tool_call_id: call.call_id.clone(),
             subagent_type: optional_string("subagent_type").unwrap_or_default(),
             model_id: string("model")?,
+            model_parameters: context.task_model(call).parameters,
             prompt: string("prompt")?,
             readonly: false,
             resume_agent_id: optional_string("resume"),

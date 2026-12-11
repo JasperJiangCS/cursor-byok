@@ -717,14 +717,23 @@ fn model_variant(
             }
             None => format!("{name}[context={context},fast={fast}]"),
         }),
-        legacy_slug: Some(format!(
-            "{name}-{context}{}{}",
-            effort
-                .map(|(effort, _)| format!("-{effort}"))
-                .unwrap_or_default(),
-            if fast { "-fast" } else { "" }
+        legacy_slug: Some(variant_slug(
+            name,
+            context,
+            effort.map(|(value, _)| value),
+            fast,
         )),
     }
+}
+
+pub(crate) fn variant_slug(name: &str, context: &str, effort: Option<&str>, fast: bool) -> String {
+    format!(
+        "{name}-{context}{}{}",
+        effort
+            .map(|effort| format!("-{effort}"))
+            .unwrap_or_default(),
+        if fast { "-fast" } else { "" },
+    )
 }
 
 fn model_tooltip(model: &ModelConfig) -> TooltipData {

@@ -9,7 +9,11 @@ use std::{
 
 use tokio::sync::Mutex;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
+use crate::{
+    cursor::protocol::proto::agent::v1 as pb,
+    model::{SubagentKind, ToolCall},
+    Error, Result,
+};
 
 use super::edit::EditWrite;
 
@@ -42,10 +46,8 @@ pub(crate) enum ExecStage {
 pub struct ExecContext {
     pub conversation_id: String,
     pub root_conversation_id: String,
-    pub default_subagent_model: String,
-    pub subagent_model: Option<SubagentModel>,
-    pub allow_subagents: bool,
-    pub subagents_disabled: bool,
+    pub default_subagent_model: pb::RequestedModel,
+    pub subagent_model_overrides: Vec<(SubagentKind, SubagentModelOverride)>,
     pub terminals_folder: String,
     pub admin_command_denylist: Vec<String>,
     pub mcp_routes: HashMap<(String, String), McpRoute>,
@@ -60,57 +62,105 @@ pub struct McpRoute {
 }
 
 #[derive(Clone, Debug)]
-pub enum SubagentModel {
-    Model(String),
+pub enum SubagentModelOverride {
+    Explicit(pb::RequestedModel),
+    Inherit,
     Disabled,
 }
 
+pub(crate) const TASK_MODEL_VARIANT: &str = "cursor_model_variant";
+
 impl ExecContext {
+    fn task_override(&self, call: &ToolCall) -> Option<&SubagentModelOverride> {
+        let name = call
+            .arguments
+            .get("subagent_type")
+            .and_then(serde_json::Value::as_str);
+        self.subagent_model_overrides
+            .iter()
+            .find_map(|(kind, selection)| {
+                let matches = match kind {
+                    SubagentKind::GeneralPurpose => {
+                        matches!(name, None | Some("" | "generalPurpose"))
+                    }
+                    SubagentKind::Named(kind) => name == Some(kind.as_str()),
+                };
+                matches.then_some(selection)
+            })
+    }
+
     pub fn task_disabled(&self, call: &ToolCall) -> bool {
-        if !call.name.eq_ignore_ascii_case("Task") {
-            return false;
+        call.name.eq_ignore_ascii_case("Task")
+            && matches!(
+                self.task_override(call),
+                Some(SubagentModelOverride::Disabled)
+            )
+    }
+
+    pub(crate) fn task_model(&self, call: &ToolCall) -> pb::RequestedModel {
+        match self.task_override(call) {
+            Some(SubagentModelOverride::Explicit(model)) => model.clone(),
+            Some(SubagentModelOverride::Inherit | SubagentModelOverride::Disabled) => {
+                self.default_subagent_model.clone()
+            }
+            None => {
+                let requested = call
+                    .arguments
+                    .get("model")
+                    .and_then(serde_json::Value::as_str);
+                match requested {
+                    None | Some("inherit") => self.default_subagent_model.clone(),
+                    Some(id) if id == self.default_subagent_model.model_id => {
+                        self.default_subagent_model.clone()
+                    }
+                    Some(id) => pb::RequestedModel {
+                        model_id: id.into(),
+                        ..Default::default()
+                    },
+                }
+            }
         }
-        self.subagents_disabled || matches!(self.subagent_model, Some(SubagentModel::Disabled))
     }
 
     pub fn prepare_call(&self, call: &ToolCall) -> Result<ToolCall> {
-        if !call.name.eq_ignore_ascii_case("Task") {
+        if !call.name.eq_ignore_ascii_case("Task") || self.task_disabled(call) {
             return Ok(call.clone());
-        }
-        let arguments = call
-            .arguments
-            .as_object()
-            .ok_or_else(|| Error::Protocol("Task arguments must be a JSON object".into()))?;
-        let subagent_type = arguments
-            .get("subagent_type")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("generalPurpose");
-        if self.task_disabled(call) {
-            return Ok(call.clone());
-        }
-        let model = match &self.subagent_model {
-            Some(SubagentModel::Model(model)) => model.clone(),
-            Some(SubagentModel::Disabled) => unreachable!("disabled Task returned above"),
-            None => arguments
-                .get("model")
-                .and_then(serde_json::Value::as_str)
-                .filter(|model| *model != "inherit")
-                .unwrap_or(&self.default_subagent_model)
-                .to_string(),
-        };
-        if model.is_empty() {
-            return Err(Error::Protocol(format!(
-                "Task subagent type {subagent_type} has no model"
-            )));
         }
         let mut prepared = call.clone();
-        prepared
+        let arguments = prepared
             .arguments
             .as_object_mut()
-            .expect("Task arguments were validated")
-            .insert("model".into(), serde_json::Value::String(model));
+            .ok_or_else(|| Error::Protocol("Task arguments must be a JSON object".into()))?;
+        let model = self.task_model(call);
+        if model.model_id.is_empty() {
+            return Err(Error::Protocol("Task has no model".into()));
+        }
+        arguments.remove(TASK_MODEL_VARIANT);
+        if let Some(variant) = task_model_variant(&model) {
+            arguments.insert(TASK_MODEL_VARIANT.into(), variant.into());
+        }
+        arguments.insert("model".into(), model.model_id.into());
         Ok(prepared)
     }
+}
+
+fn task_model_variant(model: &pb::RequestedModel) -> Option<String> {
+    let parameter = |id| {
+        model
+            .parameters
+            .iter()
+            .find(|param| param.id == id)
+            .map(|param| param.value.as_str())
+    };
+    let context = parameter("context")?;
+    let effort = parameter("reasoning").or_else(|| parameter("effort"));
+    let fast = parameter("fast") == Some("true");
+    Some(crate::cursor::services::model_catalog::variant_slug(
+        &model.model_id,
+        context,
+        effort,
+        fast,
+    ))
 }
 
 pub(crate) struct PendingInteraction {

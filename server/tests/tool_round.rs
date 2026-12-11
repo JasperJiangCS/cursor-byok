@@ -15,13 +15,13 @@ use cursor_server::{
         protocol::{connect, proto::agent::v1 as pb},
         tools::{
             codec,
-            runtime::{CursorToolRuntime, ExecContext},
+            runtime::{CursorToolRuntime, ExecContext, SubagentModelOverride},
             ClientToolEvent, ToolBatchState, ToolDispatcher,
         },
     },
     cursor::{TransportCommand, TransportRegistry},
     model::{
-        MessageContent, ModelConfigInput, ModelType, ProjectedContent, ToolCall,
+        MessageContent, ModelConfigInput, ModelType, ProjectedContent, SubagentKind, ToolCall,
         OPENAI_CHAT_ENDPOINT,
     },
     provider::{FinishReason, ModelEvent},
@@ -47,12 +47,13 @@ fn exec_context() -> ExecContext {
     ExecContext {
         conversation_id: "conversation".into(),
         root_conversation_id: "conversation".into(),
-        default_subagent_model: "model".into(),
-        subagent_model: None,
+        default_subagent_model: pb::RequestedModel {
+            model_id: "model".into(),
+            ..Default::default()
+        },
+        subagent_model_overrides: Vec::new(),
         terminals_folder: "/tmp/terminals".into(),
         admin_command_denylist: Vec::new(),
-        allow_subagents: true,
-        subagents_disabled: false,
         mcp_routes: std::collections::HashMap::new(),
     }
 }
@@ -709,6 +710,71 @@ async fn tool_success_is_not_inferred_from_debug_text() {
         completion.tool_call().tool,
         Some(pb::tool_call::Tool::EditToolCall(_))
     ));
+}
+
+#[test]
+fn task_launch_keeps_the_model_variant_in_execution_and_on_the_card() {
+    let selection = |id: &str, effort: &str| pb::RequestedModel {
+        model_id: id.into(),
+        parameters: [
+            ("context", "512000"),
+            ("reasoning", effort),
+            ("fast", "false"),
+        ]
+        .into_iter()
+        .map(|(id, value)| pb::requested_model::ModelParameterValue {
+            id: id.into(),
+            value: value.into(),
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let mut context = exec_context();
+    context.default_subagent_model = selection("parent", "low");
+    context.subagent_model_overrides = vec![
+        (
+            SubagentKind::Named("explore".into()),
+            SubagentModelOverride::Explicit(selection("explore-model", "medium")),
+        ),
+        (
+            SubagentKind::Named("disabled-agent".into()),
+            SubagentModelOverride::Disabled,
+        ),
+    ];
+
+    for (kind, model, effort) in [
+        ("ci-investigator", "parent", "low"),
+        ("explore", "explore-model", "medium"),
+    ] {
+        let mut task = call("task", "Task");
+        task.arguments =
+            json!({"subagent_type": kind, "prompt": "Inspect", "description": "Inspect"});
+        let prepared = context.prepare_call(&task).unwrap();
+        let message = codec::request(1, &prepared, &context).unwrap();
+        let Some(pb::agent_server_message::Message::ExecServerMessage(exec)) = message.message
+        else {
+            panic!("expected ExecServerMessage");
+        };
+        let Some(pb::exec_server_message::Message::SubagentArgs(args)) = exec.message else {
+            panic!("expected SubagentArgs");
+        };
+        assert_eq!(args.model_id, model);
+        assert_eq!(args.model_parameters, selection(model, effort).parameters);
+        let rendered = codec::render_tool_call(&prepared, false).unwrap();
+        let Some(pb::tool_call::Tool::TaskToolCall(card)) = rendered.tool else {
+            panic!("expected TaskToolCall");
+        };
+        assert_eq!(
+            card.args.unwrap().model,
+            Some(format!("{model}-512000-{effort}"))
+        );
+    }
+
+    let mut task = call("task", "Task");
+    task.arguments = json!({"subagent_type": "disabled-agent"});
+    assert!(context.task_disabled(&task));
+    task.arguments = json!({"subagent_type": "generalPurpose"});
+    assert!(!context.task_disabled(&task));
 }
 
 #[tokio::test]

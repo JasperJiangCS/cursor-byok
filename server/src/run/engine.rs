@@ -15,7 +15,6 @@ use crate::{
 
 use super::{
     consume_model_cycle,
-    model_cycle::ModelCycleFailure,
     model_retry::{should_retry, MODEL_RETRY_DELAY},
     CommitBarrier, CommitCause, MessagesCommitted, RunCommand, RunEvent, RunFailure, RunOutcome,
     RunPort,
@@ -240,18 +239,23 @@ impl RunEngine {
             // The usage anchor counts persisted messages only; a transient
             // tail is provider-visible but never committed.
             let anchored_messages = history.len();
-            let history = if prepared.action == RunAction::Compact {
-                super::history::user_terminated(
-                    history,
-                    "compaction:instruction",
-                    super::compaction::INSTRUCTIONS,
-                )
+            let mut model = prepared.model.clone();
+            let (history, omitted_history) = if prepared.action == RunAction::Compact {
+                model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
+                super::compaction::prepare_history(history, model.context_window_tokens)
             } else {
-                super::history::user_terminated(history, CONTINUE_MESSAGE_ID, CONTINUE_INSTRUCTION)
+                (
+                    super::history::user_terminated(
+                        history,
+                        CONTINUE_MESSAGE_ID,
+                        CONTINUE_INSTRUCTION,
+                    ),
+                    false,
+                )
             };
             let request = crate::model::ModelRequest {
                 prompt: prepared.prompt.clone(),
-                model: prepared.model.clone(),
+                model,
                 history,
             };
             let mut retries = 0_u32;
@@ -394,6 +398,8 @@ impl RunEngine {
                         // same prompt and gets the same refusal.
                         if !overflow_compacted
                             && prepared.action != RunAction::Compact
+                            && cycle_failure.partial_text.is_empty()
+                            && cycle_failure.partial_reasoning.is_empty()
                             && matches!(&cycle_failure.failure, RunFailure::Provider(message)
                                 if super::compaction::is_context_overflow(message))
                         {
@@ -557,6 +563,7 @@ impl RunEngine {
                         usage,
                     );
                 }
+                let summary = super::compaction::describe_coverage(summary, omitted_history);
                 let event_id = format!("summary:{}", prepared.run_id);
                 let summary_message = CanonicalMessage {
                     message_id: format!("runtime:{event_id}"),
@@ -760,32 +767,6 @@ impl RunEngine {
         }
     }
 
-    /// 摘要模型调用失败时:流里已产出的部分正文仍然远好于兜底(例如上游以
-    /// response.incomplete 终止但已写了半段摘要),优先保留;没有正文才走兜底。
-    fn summary_or_fallback(
-        failure: &ModelCycleFailure,
-        compactable: &[CanonicalMessage],
-    ) -> (String, Option<Usage>) {
-        let partial = failure.partial_text.trim();
-        if partial.is_empty() {
-            tracing::warn!(
-                error = ?failure.failure,
-                "automatic compaction model failed; using fallback"
-            );
-            (
-                super::compaction::fallback_summary(compactable),
-                failure.usage,
-            )
-        } else {
-            tracing::warn!(
-                error = ?failure.failure,
-                chars = partial.len(),
-                "automatic compaction model failed; keeping partial summary"
-            );
-            (partial.to_string(), failure.usage)
-        }
-    }
-
     async fn auto_compact(
         &self,
         prepared: &PreparedRun,
@@ -821,11 +802,13 @@ impl RunEngine {
             .begin_provider_call(&prepared.run_id)
             .await
             .map_err(|error| RunOutcome::Failed(error.into()))?;
-        let history = crate::model::project_messages(&compactable)
-            .map(|history| {
-                super::compaction::compaction_history(history, prepared.model.context_window_tokens)
-            })
+        let mut history = crate::model::project_messages(&compactable)
             .map_err(|error| RunOutcome::Failed(error.into()))?;
+        hydrate_tool_images(&self.store, &mut history)
+            .await
+            .map_err(|error| RunOutcome::Failed(error.into()))?;
+        let (history, omitted_history) =
+            super::compaction::prepare_history(history, prepared.model.context_window_tokens);
         let mut model = prepared.model.clone();
         model.max_output_tokens = Some(super::compaction::OUTPUT_TOKENS);
         model.reasoning.enabled = false;
@@ -892,23 +875,29 @@ impl RunEngine {
         };
         drop(silent_events);
         let _ = drain.await;
-        let (summary, compaction_usage) = match (break_messages.is_some(), cycle) {
-            (true, Ok(cycle)) => (
-                super::compaction::fallback_summary(&compactable),
+        if cancellation.is_cancelled() {
+            return Err(RunOutcome::Cancelled);
+        }
+        let (summary, compaction_usage) = if break_messages.is_some() {
+            let usage = match cycle {
+                Ok(cycle) => cycle.usage,
+                Err(failure) => failure.usage,
+            };
+            (super::compaction::fallback_summary(&compactable), usage)
+        } else {
+            let cycle = cycle.map_err(|failure| RunOutcome::Failed(failure.failure))?;
+            if !cycle.calls.is_empty() || cycle.text.trim().is_empty() {
+                return Err(RunOutcome::Failed(RunFailure::Protocol(
+                    "automatic compaction model did not return a usable summary".into(),
+                )));
+            }
+            (
+                super::compaction::describe_coverage(
+                    cycle.text.trim().to_string(),
+                    omitted_history,
+                ),
                 cycle.usage,
-            ),
-            (true, Err(failure)) => Self::summary_or_fallback(&failure, &compactable),
-            (false, Ok(cycle)) if cycle.calls.is_empty() && !cycle.text.trim().is_empty() => {
-                (cycle.text.trim().to_string(), cycle.usage)
-            }
-            (false, Ok(cycle)) => {
-                tracing::warn!("automatic compaction returned no usable summary; using fallback");
-                (
-                    super::compaction::fallback_summary(&compactable),
-                    cycle.usage,
-                )
-            }
-            (false, Err(failure)) => Self::summary_or_fallback(&failure, &compactable),
+            )
         };
         let event_id = format!("summary:auto:{}:{provider_call_index}", prepared.run_id);
         let summary_message = CanonicalMessage {
